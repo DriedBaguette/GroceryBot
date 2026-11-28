@@ -8,3 +8,7 @@ toolbarMode = "minimal"
 
 [browser]
 gatherUsageStats = false
+
+[server]
+# MB; coupon files are the only uploads.
+maxUploadSize = 5

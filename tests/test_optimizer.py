@@ -2,7 +2,7 @@ import itertools
 
 import pytest
 
-from grocery.optimizer import Delivery, Store, TripCosts, _all_tours, optimize
+from grocery.optimizer import Coupon, Delivery, Store, TripCosts, _all_tours, optimize
 
 
 def line_matrix(positions):
@@ -37,8 +37,8 @@ def test_splits_when_savings_beat_fuel():
 
 
 def test_item_and_order_coupons():
-    a = Store(1, "A", {"milk": 4.0, "cereal": 5.0}, item_coupons={"cereal": 2.0},
-              order_coupons=[(5.0, 100.0), (1.0, 5.0)])
+    a = Store(1, "A", {"milk": 4.0, "cereal": 5.0}, item_coupons={"cereal": [Coupon(2.0)]},
+              order_coupons=[Coupon(5.0, 100.0), Coupon(1.0, 5.0)])
     miles, minutes = line_matrix([1])
     plans, _ = optimize({"milk": 1, "cereal": 1}, [a], miles, minutes, TripCosts(0.0))
     best = plans[0]
