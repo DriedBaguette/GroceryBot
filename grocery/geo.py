@@ -13,35 +13,86 @@ import requests
 
 UA = {"User-Agent": "personal-grocery-optimizer/0.1"}
 NOMINATIM = "https://nominatim.openstreetmap.org/search"
-OVERPASS_SERVERS = [
-    "https://overpass-api.de/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
-    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
-]
+OVERPASS = "https://overpass-api.de/api/interpreter"
 OSRM = "https://router.project-osrm.org"
 TIMEOUT = 30
 
 _last_nominatim = 0.0
 
 
-def geocode(address: str) -> dict | None:
-    """Return {'lat', 'lon', 'display_name'} or None."""
+def _nominatim(params: dict) -> list[dict]:
     global _last_nominatim
     wait = 1.1 - (time.time() - _last_nominatim)  # Nominatim allows 1 request/second
     if wait > 0:
         time.sleep(wait)
     _last_nominatim = time.time()
-    r = requests.get(NOMINATIM, params={"q": address, "format": "jsonv2", "limit": 1, "countrycodes": "us"},
-                     headers=UA, timeout=TIMEOUT)
+    r = requests.get(NOMINATIM, params={"format": "jsonv2", "countrycodes": "us", **params}, headers=UA,
+                     timeout=TIMEOUT)
     r.raise_for_status()
-    rows = r.json()
+    return r.json()
+
+
+def geocode(address: str) -> dict | None:
+    """Return {'lat', 'lon', 'display_name'} or None."""
+    rows = _nominatim({"q": address, "limit": 1})
     if not rows:
         return None
     return {"lat": float(rows[0]["lat"]), "lon": float(rows[0]["lon"]), "display_name": rows[0]["display_name"]}
 
 
+def geocode_zip(zip_code: str) -> dict | None:
+    """Center of a US ZIP code."""
+    rows = _nominatim({"postalcode": zip_code.strip(), "limit": 1})
+    if not rows:
+        return None
+    return {"lat": float(rows[0]["lat"]), "lon": float(rows[0]["lon"]), "display_name": rows[0]["display_name"]}
+
+
+def _store(name, brand, street, city, plat, plon, lat, lon) -> dict:
+    where = city or street
+    return {
+        "name": f"{name} ({where})" if where else name,
+        "chain": brand or name,
+        "address": ", ".join(x for x in (street, city) if x),
+        "lat": float(plat),
+        "lon": float(plon),
+        "miles_away": round(haversine_miles(lat, lon, float(plat), float(plon)), 1),
+    }
+
+
 def find_grocery_stores(lat: float, lon: float, radius_miles: float = 5) -> list[dict]:
-    """Supermarkets and warehouse clubs (e.g. Costco) near a point, from OpenStreetMap."""
+    """Supermarkets and warehouse clubs (e.g. Costco) near a point, from OpenStreetMap.
+
+    Tries the Overpass API first (most complete); it's often overloaded, so falls back to Nominatim.
+    """
+    try:
+        out = _overpass_stores(lat, lon, radius_miles)
+    except (requests.RequestException, ValueError):
+        out = _nominatim_stores(lat, lon, radius_miles)
+    out.sort(key=lambda s: s["miles_away"])
+    return out
+
+
+def _nominatim_stores(lat: float, lon: float, radius_miles: float) -> list[dict]:
+    dlat = radius_miles / 69.0
+    dlon = radius_miles / (69.0 * math.cos(math.radians(lat)))
+    box = f"{lon - dlon},{lat + dlat},{lon + dlon},{lat - dlat}"
+    out, seen = [], set()
+    for q in ("supermarket", "Costco"):
+        for x in _nominatim({"q": q, "limit": 40, "bounded": 1, "addressdetails": 1, "viewbox": box}):
+            if x.get("osm_id") in seen or not x.get("name"):
+                continue
+            seen.add(x.get("osm_id"))
+            a = x.get("address") or {}
+            street = " ".join(v for v in (a.get("house_number"), a.get("road")) if v)
+            city = a.get("city") or a.get("town") or a.get("village") or a.get("suburb")
+            s = _store(x["name"], x["name"], street, city, x["lat"], x["lon"], lat, lon)
+            if s["miles_away"] <= radius_miles:
+                out.append(s)
+    return out
+
+
+def _overpass_stores(lat: float, lon: float, radius_miles: float) -> list[dict]:
     radius_m = int(radius_miles * 1609.34)
     q = f"""
     [out:json][timeout:25];
@@ -51,39 +102,18 @@ def find_grocery_stores(lat: float, lon: float, radius_miles: float = 5) -> list
     );
     out center tags;
     """
-    body, last_err = None, None
-    for url in OVERPASS_SERVERS:  # public servers are often busy, so fall through to mirrors
-        try:
-            r = requests.post(url, data={"data": q}, headers=UA, timeout=60)
-            r.raise_for_status()
-            body = r.json()
-            break
-        except (requests.RequestException, ValueError) as e:
-            last_err = e
-    if body is None:
-        raise requests.RequestException(f"All OpenStreetMap search servers failed: {last_err}")
+    r = requests.post(OVERPASS, data={"data": q}, headers=UA, timeout=15)
+    r.raise_for_status()
     out = []
-    for el in body.get("elements", []):
+    for el in r.json().get("elements", []):
         tags = el.get("tags") or {}
         name = tags.get("name") or tags.get("brand")
-        if not name:
-            continue
         plat = el.get("lat") or (el.get("center") or {}).get("lat")
         plon = el.get("lon") or (el.get("center") or {}).get("lon")
-        if plat is None:
+        if not name or plat is None:
             continue
         street = " ".join(x for x in (tags.get("addr:housenumber"), tags.get("addr:street")) if x)
-        address = ", ".join(x for x in (street, tags.get("addr:city")) if x)
-        where = tags.get("addr:city") or tags.get("addr:street")
-        out.append({
-            "name": f"{name} ({where})" if where else name,
-            "chain": tags.get("brand") or name,
-            "address": address,
-            "lat": float(plat),
-            "lon": float(plon),
-            "miles_away": round(haversine_miles(lat, lon, plat, plon), 1),
-        })
-    out.sort(key=lambda s: s["miles_away"])
+        out.append(_store(name, tags.get("brand"), street, tags.get("addr:city"), plat, plon, lat, lon))
     return out
 
 
