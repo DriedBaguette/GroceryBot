@@ -342,6 +342,31 @@ def car_picker(prefix: str) -> None:
         st.error(f"Car lookup failed: {e}")
 
 
+def gas_price_box(label: str, prefix: str) -> float:
+    """Gas price input that gas_fetch_button(…, prefix) can fill in."""
+    key = f"{prefix}_gas"
+    st.session_state.setdefault(key, float(setting("gas_price")))
+    return st.number_input(label, min_value=0.0, step=0.05, key=key)
+
+
+def _fetch_gas(api_key: str, fuel: str, prefix: str) -> None:
+    # Runs as a button callback: a box's value can only be set before the box is drawn.
+    try:
+        gp = gas.latest_price(api_key, fuel)
+    except (requests.RequestException, ValueError) as e:
+        # Request errors include the URL, which contains the key.
+        st.session_state[f"{prefix}_gas_error"] = f"EIA request failed: {e}".replace(api_key, "(key hidden)")
+        return
+    if not gp:
+        st.session_state[f"{prefix}_gas_error"] = "EIA returned no price."
+        return
+    price = round(gp.price, 2)  # what the box shows
+    db.set_setting("gas_price", price)
+    db.set_setting("gas_price_note", f"EIA {gp.area} average, week of {gp.week}")
+    st.session_state[f"{prefix}_gas"] = price
+    st.session_state.pop("plan_result", None)
+
+
 def gas_fetch_button(fuel: str, prefix: str) -> None:
     """Fetch this week's EIA price for the car's fuel, if a key is set."""
     if fuel == "electric":
@@ -349,16 +374,12 @@ def gas_fetch_button(fuel: str, prefix: str) -> None:
     key = os.getenv("EIA_API_KEY")
     if not key:
         st.caption("Tip: add an EIA_API_KEY (setup step 2) to fetch the weekly Seattle price automatically.")
-    elif st.button(f"Fetch this week's Seattle {fuel} price", key=f"{prefix}_eia"):
-        try:
-            gp = gas.latest_price(key, fuel)
-            if gp:
-                db.set_setting("gas_price", gp.price)
-                db.set_setting("gas_price_note", f"EIA {gp.area} average, week of {gp.week}")
-                st.rerun()
-            st.warning("EIA returned no price.")
-        except requests.RequestException as e:
-            st.error(f"EIA request failed: {e}")
+    else:
+        st.button(f"Fetch this week's Seattle {fuel} price", key=f"{prefix}_eia",
+                  on_click=_fetch_gas, args=(key, fuel, prefix))
+        error = st.session_state.pop(f"{prefix}_gas_error", None)
+        if error:
+            st.error(error)
     st.caption(f"Current: ${float(setting('gas_price')):.2f}/gal ({setting('gas_price_note')})")
 
 

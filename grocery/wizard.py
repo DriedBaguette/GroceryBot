@@ -10,8 +10,8 @@ import streamlit as st
 
 from . import cloud, db, geo
 from .kroger import KrogerClient, KrogerError
-from .ui import (car_picker, cost_per_mile, gas_fetch_button, kroger_client, list_to_text, parse_list_text,
-                 pick_and_add, save_env, save_home, search_center, setting, show_vehicle, where_saved)
+from .ui import (car_picker, cost_per_mile, gas_fetch_button, gas_price_box, kroger_client, list_to_text,
+                 parse_list_text, pick_and_add, save_env, save_home, search_center, setting, show_vehicle, where_saved)
 
 StepResult = tuple[str | None, Callable[[], str | None] | None]  # (why Next is locked, action run on Next)
 
@@ -156,10 +156,9 @@ def step_car() -> StepResult:
                                step=0.01, format="%.3f", key="wiz_elec")
         price = float(setting("gas_price"))
     else:
-        price = c2.number_input("Gas price $/gallon", value=float(setting("gas_price")), min_value=0.0, step=0.05,
-                                key="wiz_gas")
         rate = float(setting("electric_rate"))
         with c2:
+            price = gas_price_box("Gas price $/gallon", "wiz")
             gas_fetch_button((veh or {}).get("fuel", "regular"), "wiz")
 
     locked = None

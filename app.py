@@ -12,8 +12,8 @@ import streamlit as st
 from grocery import db, geo
 from grocery.kroger import KrogerClient, KrogerError
 from grocery.optimizer import MAX_STORES, Delivery, Store, TripCosts, optimize
-from grocery.ui import (car_picker, cost_per_mile, gas_fetch_button, kroger_client, load_env, mobile_css,
-                        on_streamlit_cloud, phone_access, pick_and_add, require_password, road_matrix, road_path,
+from grocery.ui import (car_picker, cost_per_mile, gas_fetch_button, gas_price_box, kroger_client, load_env,
+                        mobile_css, on_streamlit_cloud, phone_access, pick_and_add, require_password, road_matrix, road_path,
                         save_home, search_center, setting, show_vehicle, start_storage, store_label, sync_status)
 from grocery.wizard import render_wizard
 
@@ -478,7 +478,8 @@ def render_car():
 
     with st.form("trip_settings"):
         c = st.columns(3)
-        gas_price = c[0].number_input("Gas price $/gal", value=float(setting("gas_price")), min_value=0.0, step=0.05)
+        with c[0]:
+            gas_price = gas_price_box("Gas price $/gal", "tab")
         mpg = c[1].number_input("My real MPG (0 = use EPA)", value=float(setting("mpg_override")), min_value=0.0, step=0.5)
         elec = c[2].number_input("Electric rate $/kWh (EVs)", value=float(setting("electric_rate")), min_value=0.0,
                                  step=0.01, format="%.3f")
