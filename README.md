@@ -33,11 +33,13 @@ No key needed for: car MPG (EPA fueleconomy.gov), VIN decoding (NHTSA), address 
    and (optionally) what your time is worth.
 2. **Stores** – save your home address, then add stores: QFC/Fred Meyer via Kroger, others from the
    OpenStreetMap search, or by address. Turn on delivery for stores you'd consider having delivered and
-   enter the fees.
+   enter the fees. Under *Your discounts*, enter any percent off you get at a chain (employee, student…),
+   with a separate percent for the store's own brand; mark brand or excluded items on the Prices tab.
 3. **Shopping list** – include the size in the name (`milk 1 gal`), quantities are counts of that.
 4. **Prices** – pull Kroger prices automatically; type the rest into the grid. Prices are remembered,
    so you only update what changed.
-5. **Coupons** – item coupons or whole-order deals ("$10 off $75").
+5. **Coupons** – per store: item coupons or whole-order deals ("$10 off $75"), in $ or %. You can import a
+   CSV or JSON list of clipped coupons; it matches them to your list and you tick the ones to use.
 6. **Plan** – click *Find the cheapest plan*.
 
 ## Using it on your phone

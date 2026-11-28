@@ -2,16 +2,15 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date
 
 import pandas as pd
 import pydeck as pdk
 import requests
 import streamlit as st
 
-from grocery import db, geo
+from grocery import coupons, db, geo
 from grocery.kroger import KrogerClient, KrogerError
-from grocery.optimizer import MAX_STORES, Delivery, Store, TripCosts, optimize
+from grocery.optimizer import MAX_STORES, Coupon, Delivery, Store, TripCosts, optimize
 from grocery.ui import (car_picker, cost_per_mile, gas_fetch_button, gas_price_box, kroger_client, load_env,
                         mobile_css, on_streamlit_cloud, phone_access, pick_and_add, require_password, road_matrix, road_path,
                         save_home, search_center, setting, show_vehicle, start_storage, store_label, sync_status)
@@ -30,19 +29,20 @@ start_storage()
 def build_inputs():
     items = {r["item"]: r["qty"] for r in db.get_shopping_list()}
     store_rows = [s for s in db.list_stores(enabled_only=True) if s["lat"] is not None]
-    prices = defaultdict(dict)
+    prices, kinds = defaultdict(dict), defaultdict(dict)
     for p in db.get_prices():
         prices[p["store_id"]][p["item"]] = p["price"]
-    today = date.today().isoformat()
-    item_coupons, order_coupons = defaultdict(dict), defaultdict(list)
+        kinds[p["store_id"]][p["item"]] = p["discount_type"]
+    today = coupons.today()
+    item_coupons, order_coupons = defaultdict(lambda: defaultdict(list)), defaultdict(list)
     for c in db.list_coupons():
         if c["expires"] and str(c["expires"]) < today:
             continue
+        coupon = Coupon(c["amount"], c["min_spend"] or 0, bool(c["percent"]))
         if c["item"]:
-            cur = item_coupons[c["store_id"]].get(c["item"], 0)
-            item_coupons[c["store_id"]][c["item"]] = max(cur, c["amount"])
+            item_coupons[c["store_id"]][c["item"]].append(coupon)
         else:
-            order_coupons[c["store_id"]].append((c["amount"], c["min_spend"] or 0))
+            order_coupons[c["store_id"]].append(coupon)
     # Only consider stores that sell something on the list.
     store_rows = [s for s in store_rows if any(it in prices[s["id"]] for it in items)]
     stores = []
@@ -51,8 +51,10 @@ def build_inputs():
         if s["delivery_available"]:
             d = Delivery(s["delivery_fee"], s["service_fee_pct"], s["price_markup_pct"],
                          s["delivery_tip"], s["delivery_min_order"])
+        pct = {"normal": s["discount_pct"], "brand": s["brand_discount_pct"] or s["discount_pct"], "none": 0.0}
+        discounts = {it: pct.get(kind, s["discount_pct"]) for it, kind in kinds[s["id"]].items()}
         stores.append(Store(s["id"], s["name"], dict(prices[s["id"]]), dict(item_coupons[s["id"]]),
-                            order_coupons[s["id"]], d))
+                            order_coupons[s["id"]], d, discounts))
     return items, store_rows, stores
 
 
@@ -105,9 +107,11 @@ def render_plan():
         st.success(f"Saves **${one_stop.total - best.total:.2f}** vs. the best single store "
                    f"({one_stop.summary}, ${one_stop.total:.2f}).")
 
-    # A wrapping row: six across on a PC, two or three per line on a phone.
+    # A wrapping row: six or seven across on a PC, two or three per line on a phone.
+    discount = getattr(best, "discount_savings", 0.0)  # plans made before an app update don't have it
     with st.container(horizontal=True, gap="medium"):
         for label, value in [("Groceries", f"${best.shelf_cost:.2f}"), ("Coupons", f"-${best.coupon_savings:.2f}"),
+                             *([("Discounts", f"-${discount:.2f}")] if discount else []),
                              ("Fuel", f"${best.fuel_cost:.2f}"), ("Delivery", f"${best.delivery_cost:.2f}"),
                              ("Time cost", f"${best.time_cost:.2f}"),
                              (f"Driving · {best.drive_minutes:.0f} min", f"{best.miles:.1f} mi")]:
@@ -144,8 +148,11 @@ def render_visit(title, address, v):
             st.caption(address)
         df = pd.DataFrame([{
             "Item": ln.item, "Qty": f"{ln.qty:g}", "Each": f"${ln.unit_price:.2f}",
-            "Coupon": f"-${ln.coupon:.2f}" if ln.coupon else "", "Total": f"${ln.cost:.2f}",
+            "Coupon": f"-${ln.coupon:.2f}" if ln.coupon else "",
+            "Discount": f"-${ln.discount:.2f}" if getattr(ln, "discount", 0) else "", "Total": f"${ln.cost:.2f}",
         } for ln in v.lines])
+        if not any(getattr(ln, "discount", 0) for ln in v.lines):
+            df = df.drop(columns="Discount")
         if not any(ln.coupon for ln in v.lines):
             df = df.drop(columns="Coupon")  # one less column to scroll past on a phone
         st.dataframe(df, hide_index=True)
@@ -308,6 +315,48 @@ def render_stores():
         st.rerun()
 
 
+    render_discounts(stores)
+
+
+def _number(v) -> float:
+    return 0.0 if v is None or pd.isna(v) else float(v)
+
+
+def render_discounts(stores):
+    st.divider()
+    st.subheader("Your discounts")
+    st.caption("Percent off everything at a chain, such as an employee or student discount. Enter your final total "
+               "percent. If the store's own brand gets a different percent, name the brand and enter that too, then "
+               "mark which items are that brand on the Prices tab. Discounts come off after item coupons and "
+               "don't apply to delivery.")
+    chains = defaultdict(list)
+    for s in stores:
+        chains[(s["chain"] or s["name"]).strip().lower()].append(s)
+
+    def label(key):
+        pct = max(s["discount_pct"] for s in chains[key])
+        name = (chains[key][0]["chain"] or chains[key][0]["name"]).strip()
+        return f"{name} · {pct:g}% off" if pct else name
+
+    key = st.selectbox("Chain", sorted(chains), format_func=label, key="discount_chain")
+    group = chains[key]
+    with st.form(f"discount_form_{key}"):
+        c = st.columns(3)
+        pct = c[0].number_input("% off everything", 0.0, 100.0, float(max(s["discount_pct"] for s in group)), 1.0,
+                                format="%g", key=f"disc_pct_{key}")
+        brand = c[1].text_input("Store brand (optional)", next((s["brand_name"] for s in group if s["brand_name"]), ""),
+                                placeholder="Signature Select", key=f"disc_brand_{key}")
+        brand_pct = c[2].number_input("% off that brand", 0.0, 100.0,
+                                      float(max(s["brand_discount_pct"] for s in group)), 1.0, format="%g",
+                                      key=f"disc_brand_pct_{key}")
+        if st.form_submit_button("Save discounts", type="primary"):
+            for s in group:
+                db.update_store(s["id"], discount_pct=pct, brand_name=brand.strip() or None,
+                                brand_discount_pct=brand_pct)
+            st.session_state.pop("plan_result", None)
+            st.rerun()
+
+
 # =====================================================================
 # Prices
 # =====================================================================
@@ -326,7 +375,8 @@ def render_prices():
 
     st.subheader("Price grid")
     st.caption("Enter the price for one of each item. Leave blank if the store doesn't carry it. "
-               "Use the sale price if it's on sale; put digital coupons on the Coupons tab.")
+               "Use the sale price if it's on sale; put digital coupons on the Coupons tab. Enter shelf prices: "
+               "any discount you set on the Stores tab comes off automatically.")
     existing = {(p["store_id"], p["item"]): p["price"] for p in db.get_prices()}
     cols = {store_label(s): s["id"] for s in stores}
     grid = pd.DataFrame({"item": items})
@@ -350,12 +400,51 @@ def render_prices():
         st.session_state.pop("plan_result", None)
         st.rerun()
 
+    render_discount_types(stores)
+
     with st.expander("Price details"):
         names = {s["id"]: s["name"] for s in db.list_stores()}
         rows = [{"Store": names.get(p["store_id"]), "Item": p["item"], "Price": p["price"],
                  "Regular": p["regular_price"], "Product": p["product"], "Source": p["source"],
                  "Updated": p["updated_at"]} for p in db.get_prices()]
         st.dataframe(pd.DataFrame(rows), hide_index=True)
+
+
+def render_discount_types(stores):
+    stores = [s for s in stores if s["discount_pct"] or s["brand_discount_pct"]]
+    if not stores:
+        return
+    st.divider()
+    st.subheader("Which discount each item gets")
+    by_id = {s["id"]: s for s in stores}
+    sid = st.selectbox("Store", list(by_id), format_func=lambda i: store_label(by_id[i]), key="disc_store")
+    s = by_id[sid]
+    brand = s["brand_name"] or "Store brand"
+    labels = {"normal": f"Normal ({s['discount_pct']:g}%)", "none": "No discount"}
+    if s["brand_discount_pct"]:
+        labels["brand"] = f"{brand} ({s['brand_discount_pct']:g}%)"
+    wanted = {r["item"] for r in db.get_shopping_list()}
+    rows = [{"item": p["item"], "price": p["price"], "discount": labels.get(p["discount_type"], labels["normal"])}
+            for p in db.get_prices() if p["store_id"] == sid and p["item"] in wanted]
+    if not rows:
+        st.caption("Save some prices for this store first.")
+        return
+    st.caption("Pick *No discount* for things the discount doesn't cover.")
+    edited = st.data_editor(
+        pd.DataFrame(rows), hide_index=True, disabled=["item", "price"],
+        key=f"disc_types_{sid}_{st.session_state.get('disc_types_version', 0)}",
+        column_config={
+            "item": st.column_config.TextColumn("Item"),
+            "price": st.column_config.NumberColumn("Shelf", format="$%.2f"),
+            "discount": st.column_config.SelectboxColumn("Discount", options=list(labels.values()), required=True),
+        },
+    )
+    if st.button("Save item discounts", type="primary"):
+        kinds = {v: k for k, v in labels.items()}
+        db.set_discount_types(sid, {r["item"]: kinds[r["discount"]] for r in edited.to_dict("records")})
+        st.session_state.disc_types_version = st.session_state.get("disc_types_version", 0) + 1
+        st.session_state.pop("plan_result", None)
+        st.rerun()
 
 
 def render_kroger_lookup(client: KrogerClient, kroger_stores: list[dict], items: list[str]):
@@ -419,27 +508,40 @@ def render_kroger_lookup(client: KrogerClient, kroger_stores: list[dict], items:
 # =====================================================================
 # Coupons
 # =====================================================================
+OFF_DOLLARS, OFF_PERCENT = "$ off", "% off"
+
+
 def render_coupons():
     stores = db.list_stores()
     if not stores:
         st.info("Add stores first.")
         return
-    st.caption("Item coupons take $ off that item. Leave Item as *(whole order)* for things like "
-               "\"$10 off $75\". Expiry is YYYY-MM-DD; expired coupons are ignored.")
-    WHOLE = "(whole order)"
-    labels = {s["id"]: store_label(s) for s in stores}
-    ids = {v: k for k, v in labels.items()}
-    items = [WHOLE] + [r["item"] for r in db.get_shopping_list()]
-    rows = [{"store": labels.get(c["store_id"]), "item": c["item"] or WHOLE, "amount": c["amount"],
-             "min_spend": c["min_spend"], "description": c["description"], "expires": c["expires"]}
-            for c in db.list_coupons()]
-    df = pd.DataFrame(rows, columns=["store", "item", "amount", "min_spend", "description", "expires"])
+    saved = db.list_coupons()
+    by_id = {s["id"]: s for s in stores}
+    counts = {sid: sum(c["store_id"] == sid for c in saved) for sid in by_id}
+    sid = st.selectbox("Store", list(by_id), key="coupon_store",
+                       format_func=lambda i: f"{store_label(by_id[i])} · {counts[i]} coupon{'s' * (counts[i] != 1)}")
+    if message := st.session_state.pop("coupon_message", None):
+        st.success(message)
+
+    items = [coupons.WHOLE] + [r["item"] for r in db.get_shopping_list()]
+    mine = [c for c in saved if c["store_id"] == sid]
+    # Keep coupons for items that aren't on this week's list.
+    items += sorted({c["item"] for c in mine if c["item"]} - set(items))
+    rows = [{"item": c["item"] or coupons.WHOLE, "amount": c["amount"],
+             "kind": OFF_PERCENT if c["percent"] else OFF_DOLLARS, "min_spend": c["min_spend"],
+             "description": c["description"], "expires": c["expires"]} for c in mine]
+    expired = sum(1 for c in mine if c["expires"] and str(c["expires"]) < coupons.today())
+    st.caption("Leave Item as *(whole order)* for things like \"$10 off $75\". Expiry is YYYY-MM-DD; expired coupons "
+               "are ignored." + (f" {expired} here {'has' if expired == 1 else 'have'} expired." if expired else ""))
     edited = st.data_editor(
-        df, num_rows="dynamic", hide_index=True, key="coupon_editor",
+        pd.DataFrame(rows, columns=["item", "amount", "kind", "min_spend", "description", "expires"]),
+        num_rows="dynamic", hide_index=True,
+        key=f"coupon_editor_{sid}_{st.session_state.get('coupon_version', 0)}",
         column_config={
-            "store": st.column_config.SelectboxColumn("Store", options=list(labels.values()), required=True),
-            "item": st.column_config.SelectboxColumn("Item", options=items, default=WHOLE),
-            "amount": st.column_config.NumberColumn("$ off", format="$%.2f", min_value=0, required=True),
+            "item": st.column_config.SelectboxColumn("Item", options=items, default=coupons.WHOLE),
+            "amount": st.column_config.NumberColumn("Amount", min_value=0, required=True),
+            "kind": st.column_config.SelectboxColumn("Type", options=[OFF_DOLLARS, OFF_PERCENT], default=OFF_DOLLARS),
             "min_spend": st.column_config.NumberColumn("Min spend", format="$%.2f", min_value=0, default=0),
             "description": st.column_config.TextColumn("Note"),
             "expires": st.column_config.TextColumn("Expires"),
@@ -448,19 +550,104 @@ def render_coupons():
     if st.button("Save coupons", type="primary"):
         out = []
         for r in edited.to_dict("records"):
-            if not r.get("store") or pd.isna(r.get("amount")):
+            if pd.isna(r.get("amount")):
                 continue
+            expires = r["expires"].strip() if isinstance(r.get("expires"), str) else ""
+            if expires and not coupons.parse_date(expires):
+                st.error(f"Couldn't read the expiry date \"{expires}\". Use YYYY-MM-DD. Nothing was saved.")
+                return
+            item = r.get("item")
             out.append({
-                "store_id": ids[r["store"]],
-                "item": None if not r.get("item") or r["item"] == WHOLE else r["item"],
+                "item": item if isinstance(item, str) and item != coupons.WHOLE else None,
                 "amount": float(r["amount"]),
-                "min_spend": 0.0 if pd.isna(r.get("min_spend")) else float(r["min_spend"]),
-                "description": r.get("description") or None,
-                "expires": (r.get("expires") or "").strip() or None,
+                "percent": r.get("kind") == OFF_PERCENT,
+                "min_spend": _number(r.get("min_spend")),
+                "description": r["description"] if isinstance(r.get("description"), str) else None,
+                "expires": coupons.parse_date(expires),
             })
-        db.save_coupons(out)
-        st.session_state.pop("plan_result", None)
-        st.rerun()
+        db.save_store_coupons(sid, out)
+        _coupons_changed(f"Saved {len(out)} coupon{'s' * (len(out) != 1)} for {by_id[sid]['name']}.")
+
+    st.divider()
+    render_coupon_import(by_id, sid)
+
+
+def _coupons_changed(message: str):
+    st.session_state.coupon_message = message
+    st.session_state.coupon_version = st.session_state.get("coupon_version", 0) + 1
+    st.session_state.pop("plan_result", None)
+    st.rerun()
+
+
+def render_coupon_import(by_id, sid):
+    store = by_id[sid]
+    st.subheader(f"Import coupons for {store['name']}")
+    st.caption("Upload a CSV or JSON list of clipped coupons. The file itself isn't saved, only the coupons you tick.")
+    file = st.file_uploader("Coupon file", type=["csv", "json"],
+                            key=f"coupon_file_{sid}_{st.session_state.get('coupon_version', 0)}")
+    if not file:
+        return
+    try:
+        found, skipped = coupons.parse(file.name, file.getvalue())
+    except ValueError as e:
+        st.error(str(e))
+        return
+    today = coupons.today()
+    live = [c for c in found if not c["expires"] or c["expires"] >= today]
+    list_items = [r["item"] for r in db.get_shopping_list()]
+    for c in live:
+        c["item"] = coupons.match_item(c["description"], list_items) or (coupons.WHOLE if c["whole_order"] else None)
+    matched = [c for c in live if c["item"]]
+    parts = [f"**{len(matched)}** of {len(live)} current coupons match your shopping list."]
+    if len(found) > len(live):
+        parts.append(f"{len(found) - len(live)} expired.")
+    if skipped:
+        parts.append(f"{skipped} skipped (not a simple $ or % off, such as a special price).")
+    st.markdown(" ".join(parts))
+
+    show_all = len(live) > len(matched) and st.toggle("Show the ones that don't match too", key=f"coupon_all_{sid}")
+    shown = live if show_all else matched
+    if not shown:
+        return
+    st.caption("Tick the coupons for products you'd actually buy, and fix the item if the match is wrong. "
+               "⚠️ means it has extra terms, such as buying two, which the plan can't check.")
+    def deal(c):
+        off = f"{c['amount']:g}% off" if c["percent"] else f"${c['amount']:.2f} off"
+        return off + (f" ${c['min_spend']:g}" if c["min_spend"] else "")
+
+    # Name and deal first, so they're visible next to the checkbox on a phone.
+    table = pd.DataFrame([{"add": False, "description": ("⚠️ " if c["conditional"] else "") + c["description"],
+                           "deal": deal(c), "item": c["item"], "expires": c["expires"]} for c in shown])
+    edited = st.data_editor(
+        table, hide_index=True, key=f"coupon_pick_{sid}_{file.file_id}_{bool(show_all)}",
+        disabled=["description", "deal", "expires"],
+        column_config={
+            "add": st.column_config.CheckboxColumn("Add", width=50),
+            "description": st.column_config.TextColumn("Coupon", width=170),
+            "deal": st.column_config.TextColumn("Deal", width=100),
+            "item": st.column_config.SelectboxColumn("Item", options=[coupons.WHOLE] + list_items),
+            "expires": st.column_config.TextColumn("Expires"),
+        },
+    )
+    chain = (store["chain"] or "").strip().lower()
+    same = [i for i, s in by_id.items() if i != sid and chain and (s["chain"] or "").strip().lower() == chain]
+    everywhere = bool(same) and st.checkbox(f"Also add to my other {store['chain']} stores ({len(same)})", value=True,
+                                            key=f"coupon_chain_{sid}")
+    if st.button("Add ticked coupons", type="primary"):
+        ticked = [(c, r["item"]) for c, r in zip(shown, edited.to_dict("records")) if r["add"]]
+        if not ticked:
+            st.warning("Tick at least one coupon first.")
+            return
+        if any(not isinstance(item, str) for _, item in ticked):
+            st.warning("Choose an item for every ticked coupon.")
+            return
+        out = [{**c, "item": None if item == coupons.WHOLE else item} for c, item in ticked]
+        targets = [sid] + (same if everywhere else [])
+        added = db.add_coupons(targets, out)
+        already = len(out) * len(targets) - added
+        _coupons_changed(f"Added {added} coupon{'s' * (added != 1)}"
+                         + (f" across {len(targets)} stores" if len(targets) > 1 else "")
+                         + (f"; {already} already there." if already else "."))
 
 
 # =====================================================================

@@ -58,10 +58,18 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 """
 
+# Columns added after the first release; init_db adds them to databases that don't have them yet.
+NEW_COLUMNS = {
+    "stores": {"discount_pct": "REAL NOT NULL DEFAULT 0", "brand_discount_pct": "REAL NOT NULL DEFAULT 0",
+               "brand_name": "TEXT"},
+    "prices": {"discount_type": "TEXT NOT NULL DEFAULT 'normal'"},
+    "coupons": {"percent": "INTEGER NOT NULL DEFAULT 0"},
+}
+
 STORE_COLUMNS = {
     "name", "chain", "address", "lat", "lon", "kroger_location_id", "enabled",
     "delivery_available", "delivery_fee", "service_fee_pct", "price_markup_pct",
-    "delivery_tip", "delivery_min_order",
+    "delivery_tip", "delivery_min_order", "discount_pct", "brand_discount_pct", "brand_name",
 }
 
 
@@ -97,6 +105,15 @@ def connect():
 def init_db() -> None:
     with connect() as c:
         c.executescript(SCHEMA)
+        for table, columns in NEW_COLUMNS.items():
+            have = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
+            for name, kind in columns.items():
+                if name not in have:
+                    try:
+                        c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+                    except sqlite3.OperationalError as e:  # another session just added it
+                        if "duplicate column" not in str(e):
+                            raise
 
 
 # ---------- settings ----------
@@ -142,6 +159,12 @@ def add_store(**fields) -> int:
         cols = ", ".join(fields)
         marks = ", ".join("?" for _ in fields)
         cur = c.execute(f"INSERT INTO stores({cols}) VALUES({marks})", tuple(fields.values()))
+        # Discounts are chain-wide, so a new store starts with the ones set for its chain.
+        c.execute("UPDATE stores SET (discount_pct, brand_discount_pct, brand_name) = "
+                  "(SELECT discount_pct, brand_discount_pct, brand_name FROM stores WHERE id <> ? "
+                  "AND lower(trim(chain)) = lower(trim(?)) ORDER BY discount_pct DESC LIMIT 1) "
+                  "WHERE id = ? AND EXISTS (SELECT 1 FROM stores WHERE id <> ? AND lower(trim(chain)) = lower(trim(?)))",
+                  (cur.lastrowid, fields.get("chain"), cur.lastrowid, cur.lastrowid, fields.get("chain")))
         return cur.lastrowid
 
 
@@ -208,17 +231,47 @@ def delete_price(store_id: int, item: str) -> None:
         c.execute("DELETE FROM prices WHERE store_id = ? AND item = ?", (store_id, norm_item(item)))
 
 
+def set_discount_types(store_id: int, types: dict[str, str]) -> None:
+    """Which discount each item gets at a store: 'normal', 'brand' or 'none'."""
+    with connect() as c:
+        c.executemany("UPDATE prices SET discount_type = ? WHERE store_id = ? AND item = ?",
+                      [(t, store_id, norm_item(item)) for item, t in types.items()])
+
+
 # ---------- coupons ----------
 def list_coupons() -> list[dict]:
     with connect() as c:
         return [dict(r) for r in c.execute("SELECT * FROM coupons ORDER BY store_id")]
 
 
-def save_coupons(rows: list[dict]) -> None:
+_COUPON_FIELDS = ("item", "amount", "percent", "min_spend", "description", "expires")
+_INSERT_COUPON = ("INSERT INTO coupons(store_id, item, amount, percent, min_spend, description, expires) "
+                  "VALUES(?, ?, ?, ?, ?, ?, ?)")
+
+
+def _coupon_values(r: dict) -> tuple:
+    return (norm_item(r["item"]) if r.get("item") else None, float(r["amount"]), int(bool(r.get("percent"))),
+            float(r.get("min_spend") or 0), r.get("description") or None, r.get("expires") or None)
+
+
+def save_store_coupons(store_id: int, rows: list[dict]) -> None:
+    """Replace one store's coupons. Other stores' coupons aren't touched."""
     with connect() as c:
-        c.execute("DELETE FROM coupons")
-        c.executemany(
-            "INSERT INTO coupons(store_id, item, amount, min_spend, description, expires) "
-            "VALUES(:store_id, :item, :amount, :min_spend, :description, :expires)",
-            rows,
-        )
+        c.execute("DELETE FROM coupons WHERE store_id = ?", (store_id,))
+        c.executemany(_INSERT_COUPON, [(store_id, *_coupon_values(r)) for r in rows])
+
+
+def add_coupons(store_ids: list[int], rows: list[dict]) -> int:
+    """Add coupons to each store, skipping ones it already has. Returns how many were added."""
+    added = 0
+    with connect() as c:
+        for sid in store_ids:
+            have = {tuple(r) for r in c.execute(
+                f"SELECT {', '.join(_COUPON_FIELDS)} FROM coupons WHERE store_id = ?", (sid,))}
+            for r in rows:
+                values = _coupon_values(r)
+                if values not in have:
+                    have.add(values)
+                    c.execute(_INSERT_COUPON, (sid, *values))
+                    added += 1
+    return added

@@ -2,7 +2,8 @@
 
 For every combination of up to `max_stores` stores, and every choice of driving to or
 ordering delivery from each one, it:
-  1. buys each item at the cheapest store in that combination (after item coupons),
+  1. buys each item at the cheapest store in that combination (after item coupons, then any percent
+     discount such as an employee discount, which only applies in the store),
   2. applies the best whole-order coupon each store qualifies for,
   3. adds delivery fees, and
   4. adds the cost of the shortest driving loop home -> stores -> home.
@@ -30,13 +31,26 @@ class Delivery:
 
 
 @dataclass
+class Coupon:
+    amount: float            # dollars off, or percent off
+    min_spend: float = 0.0
+    percent: bool = False
+
+    def value(self, spend: float) -> float:
+        if spend < self.min_spend:
+            return 0.0
+        return min(spend * self.amount / 100 if self.percent else self.amount, spend)
+
+
+@dataclass
 class Store:
     id: int
     name: str
     prices: dict[str, float]                                          # item -> price per unit
-    item_coupons: dict[str, float] = field(default_factory=dict)      # item -> $ off that line
-    order_coupons: list[tuple[float, float]] = field(default_factory=list)  # (amount, min_spend)
+    item_coupons: dict[str, list[Coupon]] = field(default_factory=dict)  # best one is used per line
+    order_coupons: list[Coupon] = field(default_factory=list)            # best one is used per order
     delivery: Delivery | None = None
+    discounts: dict[str, float] = field(default_factory=dict)            # item -> percent off in store
 
 
 @dataclass
@@ -53,6 +67,7 @@ class Line:
     unit_price: float
     coupon: float
     cost: float
+    discount: float = 0.0
 
 
 @dataclass
@@ -78,6 +93,7 @@ class Plan:
     drive_minutes: float
     route: list[int]  # driven store ids, in visiting order
     visits: list[Visit]
+    discount_savings: float = 0.0
 
     @property
     def summary(self) -> str:
@@ -184,23 +200,25 @@ def _evaluate(modes, need, stores, tours, miles, minutes, trip) -> Plan | None:
             if p is None:
                 continue
             unit = p * (1 + s.delivery.markup_pct / 100) if mode == "delivery" else p
-            coupon = min(s.item_coupons.get(item, 0.0), unit * qty)
-            cost = unit * qty - coupon
+            coupon = max((c.value(unit * qty) for c in s.item_coupons.get(item, ())), default=0.0)
+            pct = 0.0 if mode == "delivery" else s.discounts.get(item, 0.0)
+            discount = (unit * qty - coupon) * pct / 100
+            cost = unit * qty - coupon - discount
             if best is None or cost < best[0] - 1e-9:
-                best = (cost, i, unit, coupon)
+                best = (cost, i, unit, coupon, discount)
         if best is None:
             return None  # this combination can't supply every item
-        lines[best[1]].append(Line(item, qty, best[2], best[3], best[0]))
+        lines[best[1]].append(Line(item, qty, best[2], best[3], best[0], best[4]))
 
     visits: list[Visit] = []
-    shelf = coupons = delivery_total = 0.0
+    shelf = coupons = discounts = delivery_total = 0.0
     driven_mask = 0
     for i, mode in modes.items():
         if not lines[i]:
             return None  # a store with nothing to buy only adds cost; a smaller plan covers this
         s = stores[i]
         subtotal = sum(ln.cost for ln in lines[i])
-        order_coupon = min(max((a for a, m in s.order_coupons if subtotal >= m), default=0.0), subtotal)
+        order_coupon = max((c.value(subtotal) for c in s.order_coupons), default=0.0)
         dcost = 0.0
         if mode == "delivery":
             d = s.delivery
@@ -211,6 +229,7 @@ def _evaluate(modes, need, stores, tours, miles, minutes, trip) -> Plan | None:
             driven_mask |= 1 << i
         shelf += sum(ln.unit_price * ln.qty for ln in lines[i])
         coupons += sum(ln.coupon for ln in lines[i]) + order_coupon
+        discounts += sum(ln.discount for ln in lines[i])
         delivery_total += dcost
         visits.append(Visit(s.id, s.name, mode, lines[i], subtotal, order_coupon, dcost))
 
@@ -225,7 +244,7 @@ def _evaluate(modes, need, stores, tours, miles, minutes, trip) -> Plan | None:
 
     rank = {stores[j].id: k for k, j in enumerate(order)}
     visits.sort(key=lambda v: (v.mode != "drive", rank.get(v.store_id, 0)))
-    total = shelf - coupons + delivery_total + fuel + time_cost
+    total = shelf - coupons - discounts + delivery_total + fuel + time_cost
     return Plan(
         total=round(total, 2),
         shelf_cost=round(shelf, 2),
@@ -237,4 +256,5 @@ def _evaluate(modes, need, stores, tours, miles, minutes, trip) -> Plan | None:
         drive_minutes=round(trip_minutes),
         route=[stores[j].id for j in order],
         visits=visits,
+        discount_savings=round(discounts, 2),
     )
