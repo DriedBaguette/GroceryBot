@@ -79,6 +79,14 @@ def test_time_value_adds_cost():
     assert plans[0].time_cost == pytest.approx(15.0)
 
 
+def test_parse_list_text():
+    from grocery.ui import list_to_text, parse_list_text
+    rows = parse_list_text("milk 1 gal x2\n\n- eggs 12ct\nbananas lb X3.5\n")
+    assert rows == [{"item": "milk 1 gal", "qty": 2.0}, {"item": "eggs 12ct", "qty": 1.0},
+                    {"item": "bananas lb", "qty": 3.5}]
+    assert parse_list_text(list_to_text(rows)) == rows
+
+
 def test_held_karp_matches_brute_force():
     import random
     rnd = random.Random(1)

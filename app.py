@@ -1,102 +1,24 @@
 """Grocery Run Optimizer — run with:  streamlit run app.py"""
 from __future__ import annotations
 
-import os
 from collections import defaultdict
 from datetime import date
-from pathlib import Path
 
 import pandas as pd
 import pydeck as pdk
 import requests
 import streamlit as st
-from dotenv import load_dotenv
 
-from grocery import db, gas, geo, vehicle
+from grocery import db, geo
 from grocery.kroger import KrogerClient, KrogerError
 from grocery.optimizer import MAX_STORES, Delivery, Store, TripCosts, optimize
+from grocery.ui import (car_picker, cost_per_mile, gas_fetch_button, kroger_client, load_env, pick_and_add,
+                        road_matrix, road_path, save_home, search_center, setting, show_vehicle, store_label)
+from grocery.wizard import render_wizard
 
-load_dotenv(Path(__file__).parent / ".env")
+load_env()
 st.set_page_config(page_title="Grocery Run Optimizer", page_icon="🛒", layout="wide")
 db.init_db()
-
-DEFAULTS = {
-    "home": None,              # {"address", "lat", "lon"}
-    "zip": "98028",            # Kenmore
-    "vehicle": None,           # dict from vehicle.details()
-    "mpg_override": 0.0,
-    "gas_price": 4.50,
-    "gas_price_note": "entered by hand",
-    "electric_rate": 0.13,
-    "extra_cost_per_mile": 0.0,
-    "time_value_per_hour": 0.0,
-    "minutes_per_stop": 10.0,
-    "max_stores": 3,
-}
-
-
-def setting(key):
-    return db.get_setting(key, DEFAULTS.get(key))
-
-
-def kroger_client() -> KrogerClient | None:
-    cid, secret = os.getenv("KROGER_CLIENT_ID"), os.getenv("KROGER_CLIENT_SECRET")
-    if not cid or not secret:
-        return None
-    if "kroger" not in st.session_state:
-        st.session_state.kroger = KrogerClient(cid, secret)
-    return st.session_state.kroger
-
-
-def store_label(s: dict) -> str:
-    return f"{s['name']} #{s['id']}"
-
-
-def cost_per_mile() -> tuple[float | None, str]:
-    veh = setting("vehicle")
-    extra = float(setting("extra_cost_per_mile") or 0)
-    if veh and veh.get("fuel") == "electric":
-        kwh, rate = veh.get("kwh_per_100mi"), float(setting("electric_rate"))
-        if not kwh:
-            return None, "No kWh/100mi for this EV."
-        return kwh / 100 * rate + extra, f"{kwh:.0f} kWh/100mi × ${rate:.3f}/kWh"
-    mpg = float(setting("mpg_override") or 0) or (veh or {}).get("errand_mpg")
-    price = float(setting("gas_price") or 0)
-    if not mpg:
-        return None, "Pick your car (or enter your MPG) on the Car & gas tab."
-    if not price:
-        return None, "Enter a gas price on the Car & gas tab."
-    return price / mpg + extra, f"${price:.2f}/gal ÷ {mpg:.1f} mpg"
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def fe_years():
-    return vehicle.years()
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def fe_makes(year):
-    return vehicle.makes(year)
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def fe_models(year, make):
-    return vehicle.models(year, make)
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def fe_options(year, make, model):
-    return vehicle.options(year, make, model)
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def road_matrix(points: tuple):
-    return geo.driving_matrix(list(points))
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def road_path(points: tuple):
-    return geo.route_path(list(points))
 
 
 # =====================================================================
@@ -273,27 +195,25 @@ def render_list():
 def render_stores():
     st.subheader("Home")
     home = setting("home")
-    c1, c2 = st.columns([3, 1])
-    addr = c1.text_input("Home address (only used for routing)", value=(home or {}).get("address", ""))
-    zip_code = c2.text_input("ZIP (for store search)", value=setting("zip"))
-    if st.button("Save home"):
-        try:
-            g = geo.geocode(addr) if addr else None
-        except requests.RequestException as e:
-            g = None
-            st.error(f"Lookup failed: {e}")
-        if g:
-            db.set_setting("home", {"address": addr, "lat": g["lat"], "lon": g["lon"]})
-            db.set_setting("zip", zip_code)
-            st.success(f"Found: {g['display_name']}")
-            st.rerun()
+    c1, c2 = st.columns([1, 3])
+    home_zip = c1.text_input("ZIP code", value=setting("zip"), max_chars=5)
+    addr = c2.text_input("Street address (optional, for more accurate distances)",
+                         value=(home or {}).get("street", ""))
+    if st.button("Save home") and home_zip.strip():
+        err = save_home(addr, home_zip)
+        if err:
+            st.error(err)
         else:
-            st.error("Couldn't find that address.")
+            st.session_state.pop("plan_result", None)
+            st.rerun()
     if home:
         st.caption(f"Saved: {home['address']} ({home['lat']:.4f}, {home['lon']:.4f})")
 
     st.divider()
     st.subheader("Add stores")
+    c1, c2 = st.columns([1, 3])
+    zip_code = c1.text_input("Search near ZIP", value=setting("zip"), max_chars=5, key="store_search_zip")
+    c2.caption("Defaults to your home ZIP. Change it to find stores somewhere else.")
     t1, t2, t3 = st.tabs(["QFC / Fred Meyer (Kroger API)", "Other stores nearby (OpenStreetMap)", "Add by address"])
     with t1:
         client = kroger_client()
@@ -309,13 +229,16 @@ def render_stores():
                     st.error(str(e))
             pick_and_add("kroger_locs", ["name", "chain", "address"])
     with t2:
-        if not home:
-            st.info("Save your home address first.")
+        if not home and not zip_code:
+            st.info("Enter a ZIP code first.")
         else:
-            radius = st.slider("Radius (miles)", 1, 15, 5, key="osm_radius")
+            radius = st.slider("Radius (miles)", 1, 25, 5, key="osm_radius")
             if st.button("Search nearby stores"):
                 try:
-                    st.session_state.osm_stores = geo.find_grocery_stores(home["lat"], home["lon"], radius)
+                    center = search_center(zip_code)
+                    if not center:
+                        raise requests.RequestException("Couldn't find that ZIP code.")
+                    st.session_state.osm_stores = geo.find_grocery_stores(*center, radius)
                 except requests.RequestException as e:
                     st.error(f"Search failed: {e}")
             st.caption("Tip: if you have Kroger API keys, add QFC and Fred Meyer from the first tab instead "
@@ -371,24 +294,6 @@ def render_stores():
             db.update_store(int(row["id"]), **{k: (int(v) if isinstance(v, bool) else v)
                                                 for k, v in row.items() if k not in ("id", "delete")})
         st.session_state.pop("plan_result", None)
-        st.rerun()
-
-
-def pick_and_add(state_key: str, show_cols: list[str]):
-    results = st.session_state.get(state_key)
-    if results is None:
-        return
-    if not results:
-        st.caption("No stores found.")
-        return
-    df = pd.DataFrame(results)
-    df.insert(0, "add", False)
-    edited = st.data_editor(df[["add"] + show_cols], hide_index=True, key=f"{state_key}_editor",
-                            disabled=show_cols, column_config={"add": st.column_config.CheckboxColumn("Add")})
-    if st.button("Add selected", key=f"{state_key}_add"):
-        for i in edited.index[edited["add"]]:
-            db.add_store(**results[i])
-        st.session_state.pop(state_key)
         st.rerun()
 
 
@@ -552,65 +457,13 @@ def render_coupons():
 # =====================================================================
 def render_car():
     veh = setting("vehicle")
-    if veh:
-        st.success(f"**{veh['label']}**")
-        if veh["fuel"] == "electric":
-            st.write(f"Electric · {veh.get('kwh_per_100mi') or '?'} kWh/100mi")
-        else:
-            st.write(f"EPA: {veh['city_mpg']:.0f} city / {veh['hwy_mpg']:.0f} hwy / {veh['comb_mpg']:.0f} combined · "
-                     f"errand estimate **{veh['errand_mpg']} mpg** (70% city) · fuel: {veh['fuel']}")
-
+    show_vehicle(veh)
     st.subheader("Find your car")
-    mode = st.radio("Look up by", ["Year / make / model", "VIN"], horizontal=True)
-    try:
-        if mode == "VIN":
-            vin = st.text_input("VIN (17 characters)")
-            if st.button("Decode VIN") and vin:
-                dec = vehicle.decode_vin(vin)
-                st.session_state.vin_decoded = dec
-                st.session_state.vin_options = vehicle.match_vin_options(dec)
-            dec = st.session_state.get("vin_decoded")
-            opts = st.session_state.get("vin_options")
-            if dec:
-                st.caption(f"VIN says: {dec['year']} {dec['make']} {dec['model']} {dec['trim']}")
-                if not opts:
-                    st.warning("No EPA match found. Try Year / make / model instead.")
-                else:
-                    pick = st.selectbox("Closest EPA match", opts, format_func=lambda o: o["text"])
-                    if st.button("Use this car", type="primary"):
-                        db.set_setting("vehicle", vehicle.details(pick["value"]))
-                        st.rerun()
-        else:
-            c = st.columns(4)
-            year = c[0].selectbox("Year", fe_years())
-            make = c[1].selectbox("Make", fe_makes(year)) if year else None
-            model = c[2].selectbox("Model", fe_models(year, make)) if make else None
-            opts = fe_options(year, make, model) if model else []
-            opt = c[3].selectbox("Engine / trim", opts, format_func=lambda o: o["text"]) if opts else None
-            if opt and st.button("Use this car", type="primary"):
-                db.set_setting("vehicle", vehicle.details(opt["value"]))
-                st.rerun()
-    except (requests.RequestException, ValueError) as e:
-        st.error(f"Car lookup failed: {e}")
+    car_picker("tab")
 
     st.divider()
     st.subheader("Fuel price")
-    fuel = (veh or {}).get("fuel", "regular")
-    key = os.getenv("EIA_API_KEY")
-    if fuel != "electric":
-        if key and st.button(f"Fetch this week's {fuel} price (EIA)"):
-            try:
-                gp = gas.latest_price(key, fuel)
-                if gp:
-                    db.set_setting("gas_price", gp.price)
-                    db.set_setting("gas_price_note", f"EIA {gp.area} average, week of {gp.week}")
-                    st.rerun()
-                st.warning("EIA returned no price.")
-            except requests.RequestException as e:
-                st.error(f"EIA request failed: {e}")
-        elif not key:
-            st.caption("Add `EIA_API_KEY` to `.env` to fetch weekly Seattle prices automatically.")
-        st.caption(f"Current: ${float(setting('gas_price')):.2f}/gal ({setting('gas_price_note')})")
+    gas_fetch_button((veh or {}).get("fuel", "regular"), "tab")
 
     with st.form("trip_settings"):
         c = st.columns(3)
@@ -640,8 +493,18 @@ def render_car():
 
 
 # =====================================================================
-st.title("🛒 Grocery Run Optimizer")
-tabs = st.tabs(["🧭 Plan", "📝 Shopping list", "🏪 Stores", "💲 Prices", "🏷️ Coupons", "🚗 Car & gas"])
-for tab, fn in zip(tabs, [render_plan, render_list, render_stores, render_prices, render_coupons, render_car]):
-    with tab:
-        fn()
+if not setting("setup_complete"):
+    render_wizard()
+else:
+    with st.sidebar:
+        st.caption("Change your home, car, stores or keys step by step.")
+        if st.button("Run setup again"):
+            db.set_setting("setup_complete", False)
+            db.set_setting("setup_step", 0)
+            st.session_state.pop("wizard_step", None)
+            st.rerun()
+    st.title("🛒 Grocery Run Optimizer")
+    tabs = st.tabs(["🧭 Plan", "📝 Shopping list", "🏪 Stores", "💲 Prices", "🏷️ Coupons", "🚗 Car & gas"])
+    for tab, fn in zip(tabs, [render_plan, render_list, render_stores, render_prices, render_coupons, render_car]):
+        with tab:
+            fn()
