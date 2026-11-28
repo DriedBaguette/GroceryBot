@@ -73,6 +73,10 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+# Called after any change is committed (cloud.py uses this to upload the database).
+on_write: list = []
+
+
 @contextmanager
 def connect():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -82,8 +86,12 @@ def connect():
     try:
         yield conn
         conn.commit()
+        changed = conn.total_changes > 0
     finally:
         conn.close()
+    if changed:
+        for fn in on_write:
+            fn()
 
 
 def init_db() -> None:

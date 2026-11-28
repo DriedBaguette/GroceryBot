@@ -13,14 +13,15 @@ from grocery import db, geo
 from grocery.kroger import KrogerClient, KrogerError
 from grocery.optimizer import MAX_STORES, Delivery, Store, TripCosts, optimize
 from grocery.ui import (car_picker, cost_per_mile, gas_fetch_button, kroger_client, load_env, mobile_css,
-                        phone_access, pick_and_add, road_matrix, road_path, save_home, search_center, setting,
-                        show_vehicle, store_label)
+                        on_streamlit_cloud, phone_access, pick_and_add, require_password, road_matrix, road_path,
+                        save_home, search_center, setting, show_vehicle, start_storage, store_label, sync_status)
 from grocery.wizard import render_wizard
 
 load_env()
 st.set_page_config(page_title="Grocery Run Optimizer", page_icon="🛒", layout="wide")
 mobile_css()
-db.init_db()
+require_password()
+start_storage()
 
 
 # =====================================================================
@@ -228,7 +229,7 @@ def render_stores():
     with t1:
         client = kroger_client()
         if not client:
-            st.info("Add `KROGER_CLIENT_ID` and `KROGER_CLIENT_SECRET` to `.env` to search QFC and Fred Meyer "
+            st.info("Add `KROGER_CLIENT_ID` and `KROGER_CLIENT_SECRET` (to `.env`, or the app's Secrets when hosted) to search QFC and Fred Meyer "
                     "and pull their prices automatically. See README.")
         else:
             radius = st.slider("Radius (miles)", 2, 25, 8, key="kr_radius")
@@ -507,8 +508,10 @@ if not setting("setup_complete"):
     render_wizard()
 else:
     with st.sidebar:
-        phone_access()
-        st.divider()
+        sync_status()
+        if not on_streamlit_cloud():
+            phone_access()
+            st.divider()
         st.caption("Change your home, car, stores or keys step by step.")
         if st.button("Run setup again"):
             db.set_setting("setup_complete", False)

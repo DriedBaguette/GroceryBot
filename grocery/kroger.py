@@ -34,7 +34,7 @@ class KrogerClient:
             timeout=TIMEOUT,
         )
         if r.status_code != 200:
-            raise KrogerError(f"Kroger sign-in failed ({r.status_code}). Check KROGER_CLIENT_ID / SECRET in .env.")
+            raise KrogerError(f"Kroger sign-in failed ({r.status_code}). Check KROGER_CLIENT_ID / SECRET (.env or app Secrets).")
         body = r.json()
         self._token = body["access_token"]
         self._expires = time.time() + float(body.get("expires_in", 1800))

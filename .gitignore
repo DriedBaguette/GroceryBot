@@ -6,3 +6,6 @@ __pycache__/
 data/
 browser_sessions/
 .claude/
+
+# Streamlit secrets (tokens, keys, password)
+.streamlit/secrets.toml

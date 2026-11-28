@@ -8,10 +8,10 @@ from typing import Callable
 import requests
 import streamlit as st
 
-from . import db, geo
+from . import cloud, db, geo
 from .kroger import KrogerClient, KrogerError
 from .ui import (car_picker, cost_per_mile, gas_fetch_button, kroger_client, list_to_text, parse_list_text,
-                 pick_and_add, save_env, save_home, search_center, setting, show_vehicle)
+                 pick_and_add, save_env, save_home, search_center, setting, show_vehicle, where_saved)
 
 StepResult = tuple[str | None, Callable[[], str | None] | None]  # (why Next is locked, action run on Next)
 
@@ -66,13 +66,15 @@ def step_welcome() -> StepResult:
         "4. **Stores** — which ones you're willing to shop at\n"
         "5. **Preferences** — how many stops you'll make, what your time is worth\n"
         "6. **Shopping list** — your usual items\n\n"
-        "Everything is saved on this computer only. You can come back and change any of it later."
+        f"Everything is saved {where_saved()}. You can come back and change any of it later."
     )
     return None, None
 
 
 def step_keys() -> StepResult:
     st.subheader("API keys (optional)")
+    if cloud.enabled():
+        return _keys_from_secrets()
     st.write("You can skip this and enter prices by hand. Keys are saved in the `.env` file on this PC, "
              "which is never uploaded to GitHub.")
     with st.expander("How to get a Kroger key (QFC + Fred Meyer prices) — free", expanded=False):
@@ -103,9 +105,20 @@ def step_keys() -> StepResult:
     return locked, save
 
 
+def _keys_from_secrets() -> StepResult:
+    """Hosted copy: files don't survive restarts, so keys come from the app's Secrets instead."""
+    st.write("You can skip this and enter prices by hand. On the hosted app, keys go in the app's **Secrets** "
+             "(share.streamlit.io → your app → ⋮ → Settings → Secrets), not here.")
+    have = {k: bool(os.getenv(k)) for k in ("KROGER_CLIENT_ID", "KROGER_CLIENT_SECRET", "EIA_API_KEY")}
+    st.markdown("\n".join(f"- `{k}`: {'✅ set' if v else '— not set'}" for k, v in have.items()))
+    st.code('KROGER_CLIENT_ID = "..."\nKROGER_CLIENT_SECRET = "..."\nEIA_API_KEY = "..."', language="toml")
+    st.caption("After saving secrets, the app restarts by itself within a minute.")
+    return None, None
+
+
 def step_home() -> StepResult:
     st.subheader("Where do your trips start?")
-    st.write("Used only to calculate driving distances, and stored on this PC. "
+    st.write(f"Used only to calculate driving distances, and saved {where_saved()}. "
              "A ZIP code is enough; add your street address for more accurate distances.")
     home = setting("home") or {}
     zip_code = st.text_input("ZIP code", value=setting("zip") or "", max_chars=5, placeholder="98028", key="wiz_zip")

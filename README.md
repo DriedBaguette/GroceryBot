@@ -59,6 +59,45 @@ The app runs on your PC, and your phone opens it in its browser over your home W
 
 Tip: in your phone's browser, use *Add to Home Screen* to get an app icon.
 
+## Web app (use it on your phone without your PC)
+
+The app can run for free on **Streamlit Community Cloud**, straight from this GitHub repo. Your data is
+saved to a separate **private** GitHub repo, because the host wipes its own files whenever the app restarts.
+
+**1. Make a token for the data repo** (GitHub → Settings → Developer settings → Personal access tokens →
+*Fine-grained tokens* → *Generate new token*):
+- Repository access: **Only select repositories** → `GroceryBot-data`
+- Permissions → Repository → **Contents: Read and write** (nothing else)
+- Copy the token (`github_pat_...`). Don't reuse an older token with wider access.
+
+**2. Deploy:** go to **share.streamlit.io**, sign in with GitHub, *Create app* → deploy from GitHub:
+repository `DriedBaguette/GroceryBot`, branch `main`, main file `app.py`. Before deploying, open
+**Advanced settings** and paste into **Secrets**:
+
+```toml
+GROCERY_DATA_REPO = "DriedBaguette/GroceryBot-data"
+GROCERY_DATA_TOKEN = "github_pat_..."
+APP_PASSWORD = "pick-a-password"
+
+# Optional, same as .env on your PC:
+KROGER_CLIENT_ID = ""
+KROGER_CLIENT_SECRET = ""
+EIA_API_KEY = ""
+```
+
+**3. Make it private:** in the app, *Share* (top right) → **Only specific people can view this app** →
+invite your own email. The free plan allows one private app. `APP_PASSWORD` is a second lock on top.
+
+**4. On your phone:** open the `...streamlit.app` address and use *Add to Home Screen*.
+
+Notes:
+- After a while unused, the app sleeps; the first visit takes ~30 seconds to wake it.
+- Changes are uploaded a few seconds after you make them (one commit per burst of edits).
+- To share data with the PC copy, put the same `GROCERY_DATA_REPO` / `GROCERY_DATA_TOKEN` in your PC's
+  `.env`. Each copy checks for newer data when you open it; if you edit on both at the same moment,
+  the last save wins.
+- If the app can't load your data (bad token, GitHub down) it stops and says so instead of saving over it.
+
 ## How the optimizer works
 
 `grocery/optimizer.py` tries every combination of up to *max stores*, and for each store whether you

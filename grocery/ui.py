@@ -1,8 +1,10 @@
 """Streamlit helpers shared by the main app and the setup wizard."""
 from __future__ import annotations
 
+import hmac
 import os
 import re
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -10,7 +12,7 @@ import requests
 import streamlit as st
 from dotenv import load_dotenv
 
-from . import db, gas, geo, vehicle
+from . import cloud, db, gas, geo, vehicle
 from .kroger import KrogerClient
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -37,9 +39,67 @@ def setting(key):
     return db.get_setting(key, DEFAULTS.get(key))
 
 
-# ---------- .env (API keys) ----------
+# ---------- .env / Streamlit secrets (API keys) ----------
 def load_env() -> None:
     load_dotenv(ENV_PATH, override=True)
+    # Hosted: keys live in Streamlit secrets (app settings → Secrets). Expose them like .env values.
+    try:
+        for k, v in st.secrets.items():
+            if isinstance(v, (str, int, float)) and not os.getenv(k):
+                os.environ[k] = str(v)
+    except Exception:  # no secrets file: running locally with .env only
+        pass
+
+
+def on_streamlit_cloud() -> bool:
+    return str(ROOT).replace("\\", "/").startswith("/mount/src/")
+
+
+def where_saved() -> str:
+    return "in your private GitHub data repo" if cloud.enabled() else "on this computer only"
+
+
+def require_password() -> None:
+    """If APP_PASSWORD is set, show a login box until it's entered. Stops the page otherwise."""
+    pw = os.getenv("APP_PASSWORD", "")
+    if not pw or st.session_state.get("authed"):
+        return
+    st.title("🛒 Grocery Run Optimizer")
+    with st.form("login"):
+        entered = st.text_input("Password", type="password")
+        if st.form_submit_button("Unlock", type="primary"):
+            if hmac.compare_digest(entered.encode(), pw.encode()):
+                st.session_state.authed = True
+                st.rerun()
+            st.error("Wrong password.")
+    st.stop()
+
+
+def start_storage() -> None:
+    """Load saved data from GitHub (if set up) and stop with a clear message if that failed."""
+    cloud.start()
+    s = cloud.status()
+    if s["blocked"]:
+        st.error(s["blocked"] + "\n\nSaving is switched off so nothing gets overwritten. Fix the "
+                 "`GROCERY_DATA_*` secrets, then reboot the app (⋮ → Reboot app on share.streamlit.io).")
+        st.stop()
+    if s["enabled"] and not st.session_state.get("_synced"):
+        cloud.refresh()
+        st.session_state._synced = True
+    db.init_db()
+
+
+def sync_status() -> None:
+    s = cloud.status()
+    if not s["enabled"]:
+        return
+    if s["error"]:
+        st.warning(f"☁️ {s['error']}")
+    elif s["pending"]:
+        st.caption("☁️ Saving to GitHub…")
+    elif s["last_sync"]:
+        mins = int((time.time() - s["last_sync"]) // 60)
+        st.caption(f"☁️ Synced with GitHub {'just now' if mins < 1 else f'{mins} min ago'}")
 
 
 def save_env(values: dict[str, str]) -> None:
@@ -288,7 +348,7 @@ def gas_fetch_button(fuel: str, prefix: str) -> None:
         return
     key = os.getenv("EIA_API_KEY")
     if not key:
-        st.caption("Tip: add an EIA key (setup step 2) to fetch the weekly Seattle price automatically.")
+        st.caption("Tip: add an EIA_API_KEY (setup step 2) to fetch the weekly Seattle price automatically.")
     elif st.button(f"Fetch this week's Seattle {fuel} price", key=f"{prefix}_eia"):
         try:
             gp = gas.latest_price(key, fuel)
