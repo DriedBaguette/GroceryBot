@@ -34,8 +34,10 @@ _MIN_SPEND = re.compile(r"off\s+(?:\w+\s+){0,4}?\$\s*" + _NUM + r"|spend(?:ing)?
                         + r"|purchases? of\s+\$\s*" + _NUM, re.I)
 _WHOLE_ORDER = re.compile(r"(?:entire|total|whole|your|next)\s+(?:\w+\s+){0,2}?(?:order|purchase|basket|transaction)"
                           r"|storewide|off\s+\$\s*\d", re.I)
-_CONDITIONAL = re.compile(r"\bbuy\b|\bbogo\b|\bfree\b|\bwhen you (?:buy|purchase)|\bany \d|\bpurchase of \d|\bon (?:two|three|\d)\b",
-                          re.I)
+# "Buy one" is just buying the item, unless it's "buy one, get one".
+_CONDITIONAL = re.compile(r"\bbuy\b(?!\s*(?:one|1\b))|\bbogo\b|\bget (?:one|two|\d|a )|(?<![\w-] )(?<!-)\bfree (?:with|when|item)"
+                          r"|\bany (?:[2-9]|two|three)|\bpurchase of (?:[2-9]|two|three)"
+                          r"|\bon (?:two|three|[2-9])\b|\bwhen you purchase (?:[2-9]|two|three)", re.I)
 _WORD = re.compile(r"[a-z]+")
 _UNITS = {"oz", "lb", "lbs", "ct", "gal", "gallon", "pk", "pack", "qt", "pt", "ml", "l", "g", "kg", "ea", "each",
           "dozen", "doz", "fl", "count", "bag", "box", "can"}
@@ -150,7 +152,7 @@ def parse(name: str, data: bytes) -> tuple[list[dict], int]:
 
         deal_text = " · ".join(dict.fromkeys(pick(_DEAL_KEYS) + pick(_AMOUNT_KEYS)))
         about = " · ".join(dict.fromkeys(pick(_TEXT_KEYS)))
-        everything = f"{deal_text} · {about}".strip(" ·")
+        everything = f"{deal_text} · {about} · {r.get('terms', '')}".strip(" ·")
 
         deal = read_deal(deal_text)
         if not deal:
@@ -187,3 +189,22 @@ def match_item(text: str, items: list[str]) -> str | None:
     have = _words(text)
     hits = [(len(_words(it)), it) for it in items if _words(it) and _words(it) <= have]
     return max(hits)[1] if hits else None
+
+
+# ---------------------------------------------------------------- lists sent by the coupon clippers
+BOT_FILES = {"safeway": "coupons/safeway.json"}  # chain -> file in the private data repo
+STALE_DAYS = 3
+
+
+def exported_age_days(data: bytes) -> float | None:
+    """How long ago the clipper saved this list, or None if the file doesn't say."""
+    try:
+        when = datetime.fromisoformat(json.loads(data)["exported_at"])
+        return (datetime.now(timezone.utc) - when).total_seconds() / 86400
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def same_deal(c: dict) -> tuple:
+    """Identifies a coupon whatever shopping-list item it was put on."""
+    return c["description"], round(float(c["amount"]), 2), bool(c["percent"]), c["expires"] or None

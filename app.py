@@ -8,7 +8,7 @@ import pydeck as pdk
 import requests
 import streamlit as st
 
-from grocery import coupons, db, geo
+from grocery import cloud, coupons, db, geo
 from grocery.kroger import KrogerClient, KrogerError
 from grocery.optimizer import MAX_STORES, Coupon, Delivery, Store, TripCosts, optimize
 from grocery.ui import (car_picker, cost_per_mile, gas_fetch_button, gas_price_box, kroger_client, load_env,
@@ -530,12 +530,12 @@ def render_coupons():
     items += sorted({c["item"] for c in mine if c["item"]} - set(items))
     rows = [{"item": c["item"] or coupons.WHOLE, "amount": c["amount"],
              "kind": OFF_PERCENT if c["percent"] else OFF_DOLLARS, "min_spend": c["min_spend"],
-             "description": c["description"], "expires": c["expires"]} for c in mine]
+             "description": c["description"], "expires": c["expires"], "source": c["source"]} for c in mine]
     expired = sum(1 for c in mine if c["expires"] and str(c["expires"]) < coupons.today())
     st.caption("Leave Item as *(whole order)* for things like \"$10 off $75\". Expiry is YYYY-MM-DD; expired coupons "
                "are ignored." + (f" {expired} here {'has' if expired == 1 else 'have'} expired." if expired else ""))
     edited = st.data_editor(
-        pd.DataFrame(rows, columns=["item", "amount", "kind", "min_spend", "description", "expires"]),
+        pd.DataFrame(rows, columns=["item", "amount", "kind", "min_spend", "description", "expires", "source"]),
         num_rows="dynamic", hide_index=True,
         key=f"coupon_editor_{sid}_{st.session_state.get('coupon_version', 0)}",
         column_config={
@@ -545,6 +545,7 @@ def render_coupons():
             "min_spend": st.column_config.NumberColumn("Min spend", format="$%.2f", min_value=0, default=0),
             "description": st.column_config.TextColumn("Note"),
             "expires": st.column_config.TextColumn("Expires"),
+            "source": None,
         },
     )
     if st.button("Save coupons", type="primary"):
@@ -564,10 +565,12 @@ def render_coupons():
                 "min_spend": _number(r.get("min_spend")),
                 "description": r["description"] if isinstance(r.get("description"), str) else None,
                 "expires": coupons.parse_date(expires),
+                "source": r["source"] if isinstance(r.get("source"), str) else None,
             })
         db.save_store_coupons(sid, out)
         _coupons_changed(f"Saved {len(out)} coupon{'s' * (len(out) != 1)} for {by_id[sid]['name']}.")
 
+    render_bot_coupons(by_id, sid, mine)
     st.divider()
     render_coupon_import(by_id, sid)
 
@@ -577,6 +580,63 @@ def _coupons_changed(message: str):
     st.session_state.coupon_version = st.session_state.get("coupon_version", 0) + 1
     st.session_state.pop("plan_result", None)
     st.rerun()
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def bot_file(path: str):
+    return cloud.fetch(path)
+
+
+def render_bot_coupons(by_id, sid, mine):
+    """Coupons the clipper bot has on your account, if it sends a list for this chain."""
+    path = coupons.BOT_FILES.get((by_id[sid]["chain"] or "").strip().lower())
+    if not path or not cloud.enabled():
+        return
+    st.divider()
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.subheader("Clipped by your bot")
+        if st.button("Check again", key=f"bot_refresh_{sid}"):
+            bot_file.clear()
+    try:
+        data = bot_file(path)
+        if not data:
+            st.caption("Your bot hasn't sent a coupon list yet.")
+            return
+        found, skipped = coupons.parse(path, data)
+    except (requests.RequestException, ValueError):
+        st.warning("Couldn't read your bot's coupon list right now.")
+        return
+    age = coupons.exported_age_days(data)
+    if age is None or age > coupons.STALE_DAYS:
+        st.warning("This list is " + (f"{age:.0f} days old" if age else "undated")
+                   + ", so some coupons may be gone. Check that the bot is still running.")
+    else:
+        st.caption("Updated " + ("today." if age < 1 else f"{age:.0f} day{'s' * (round(age) != 1)} ago."))
+
+    # Coupons added from the bot that have since been used or have dropped off the account.
+    current = {coupons.same_deal(c) for c in found}
+    gone = [c for c in mine if c["source"] == "bot" and coupons.same_deal(c) not in current]
+    if gone and age is not None and age <= coupons.STALE_DAYS:
+        st.warning(f"{len(gone)} coupon{'s' * (len(gone) != 1)} you added from the bot "
+                   f"{'is' if len(gone) == 1 else 'are'} no longer on your account (used or expired): "
+                   + "; ".join(c["description"] or "unnamed" for c in gone[:5]) + ("…" if len(gone) > 5 else ""))
+        if st.button("Remove them", key=f"bot_gone_{sid}"):
+            deals = {coupons.same_deal(c) for c in gone}
+            chain = {sid, *same_chain(by_id, sid)}
+            db.delete_coupons([c["id"] for c in db.list_coupons() if c["source"] == "bot" and c["store_id"] in chain
+                               and coupons.same_deal(c) in deals])
+            _coupons_changed("Removed the used and expired coupons.")
+
+    have = {coupons.same_deal(c) for c in mine}
+    new = [c for c in found if coupons.same_deal(c) not in have]
+    if len(new) < len(found):
+        st.caption(f"{len(found) - len(new)} already added.")
+    review_coupons(by_id, sid, new, skipped, f"bot_{st.session_state.get('coupon_version', 0)}", source="bot")
+
+
+def same_chain(by_id, sid) -> list[int]:
+    chain = (by_id[sid]["chain"] or "").strip().lower()
+    return [i for i, s in by_id.items() if i != sid and chain and (s["chain"] or "").strip().lower() == chain]
 
 
 def render_coupon_import(by_id, sid):
@@ -592,6 +652,12 @@ def render_coupon_import(by_id, sid):
     except ValueError as e:
         st.error(str(e))
         return
+    review_coupons(by_id, sid, found, skipped, file.file_id)
+
+
+def review_coupons(by_id, sid, found, skipped, key, source=None):
+    """Match coupons to the shopping list and let the user tick the ones to use."""
+    store = by_id[sid]
     today = coupons.today()
     live = [c for c in found if not c["expires"] or c["expires"] >= today]
     list_items = [r["item"] for r in db.get_shopping_list()]
@@ -605,7 +671,7 @@ def render_coupon_import(by_id, sid):
         parts.append(f"{skipped} skipped (not a simple $ or % off, such as a special price).")
     st.markdown(" ".join(parts))
 
-    show_all = len(live) > len(matched) and st.toggle("Show the ones that don't match too", key=f"coupon_all_{sid}")
+    show_all = len(live) > len(matched) and st.toggle("Show the ones that don't match too", key=f"coupon_all_{sid}_{source}")
     shown = live if show_all else matched
     if not shown:
         return
@@ -619,7 +685,7 @@ def render_coupon_import(by_id, sid):
     table = pd.DataFrame([{"add": False, "description": ("⚠️ " if c["conditional"] else "") + c["description"],
                            "deal": deal(c), "item": c["item"], "expires": c["expires"]} for c in shown])
     edited = st.data_editor(
-        table, hide_index=True, key=f"coupon_pick_{sid}_{file.file_id}_{bool(show_all)}",
+        table, hide_index=True, key=f"coupon_pick_{sid}_{key}_{bool(show_all)}",
         disabled=["description", "deal", "expires"],
         column_config={
             "add": st.column_config.CheckboxColumn("Add", width=50),
@@ -629,11 +695,10 @@ def render_coupon_import(by_id, sid):
             "expires": st.column_config.TextColumn("Expires"),
         },
     )
-    chain = (store["chain"] or "").strip().lower()
-    same = [i for i, s in by_id.items() if i != sid and chain and (s["chain"] or "").strip().lower() == chain]
+    same = same_chain(by_id, sid)
     everywhere = bool(same) and st.checkbox(f"Also add to my other {store['chain']} stores ({len(same)})", value=True,
-                                            key=f"coupon_chain_{sid}")
-    if st.button("Add ticked coupons", type="primary"):
+                                            key=f"coupon_chain_{sid}_{source}")
+    if st.button("Add ticked coupons", type="primary", key=f"coupon_add_{sid}_{source}"):
         ticked = [(c, r["item"]) for c, r in zip(shown, edited.to_dict("records")) if r["add"]]
         if not ticked:
             st.warning("Tick at least one coupon first.")
@@ -641,7 +706,7 @@ def render_coupon_import(by_id, sid):
         if any(not isinstance(item, str) for _, item in ticked):
             st.warning("Choose an item for every ticked coupon.")
             return
-        out = [{**c, "item": None if item == coupons.WHOLE else item} for c, item in ticked]
+        out = [{**c, "item": None if item == coupons.WHOLE else item, "source": source} for c, item in ticked]
         targets = [sid] + (same if everywhere else [])
         added = db.add_coupons(targets, out)
         already = len(out) * len(targets) - added

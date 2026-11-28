@@ -181,5 +181,18 @@ def upload() -> bool:
         return False
 
 
+def fetch(path: str) -> bytes | None:
+    """Another file from the private data repo (e.g. a coupon list), or None if it isn't there."""
+    cfg = _cfg()
+    if not cfg:
+        return None
+    r = requests.get(f"{API}/repos/{cfg['repo']}/contents/{path}", params={"ref": cfg["branch"]},
+                     headers=_headers(cfg, "application/vnd.github.raw+json"), timeout=20)
+    if r.status_code == 404:
+        return None
+    r.raise_for_status()
+    return r.content
+
+
 def status() -> dict:
     return {"enabled": enabled(), **_state}

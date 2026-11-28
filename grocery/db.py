@@ -63,7 +63,7 @@ NEW_COLUMNS = {
     "stores": {"discount_pct": "REAL NOT NULL DEFAULT 0", "brand_discount_pct": "REAL NOT NULL DEFAULT 0",
                "brand_name": "TEXT"},
     "prices": {"discount_type": "TEXT NOT NULL DEFAULT 'normal'"},
-    "coupons": {"percent": "INTEGER NOT NULL DEFAULT 0"},
+    "coupons": {"percent": "INTEGER NOT NULL DEFAULT 0", "source": "TEXT"},
 }
 
 STORE_COLUMNS = {
@@ -245,8 +245,8 @@ def list_coupons() -> list[dict]:
 
 
 _COUPON_FIELDS = ("item", "amount", "percent", "min_spend", "description", "expires")
-_INSERT_COUPON = ("INSERT INTO coupons(store_id, item, amount, percent, min_spend, description, expires) "
-                  "VALUES(?, ?, ?, ?, ?, ?, ?)")
+_INSERT_COUPON = ("INSERT INTO coupons(store_id, item, amount, percent, min_spend, description, expires, source) "
+                  "VALUES(?, ?, ?, ?, ?, ?, ?, ?)")
 
 
 def _coupon_values(r: dict) -> tuple:
@@ -258,7 +258,7 @@ def save_store_coupons(store_id: int, rows: list[dict]) -> None:
     """Replace one store's coupons. Other stores' coupons aren't touched."""
     with connect() as c:
         c.execute("DELETE FROM coupons WHERE store_id = ?", (store_id,))
-        c.executemany(_INSERT_COUPON, [(store_id, *_coupon_values(r)) for r in rows])
+        c.executemany(_INSERT_COUPON, [(store_id, *_coupon_values(r), r.get("source")) for r in rows])
 
 
 def add_coupons(store_ids: list[int], rows: list[dict]) -> int:
@@ -272,6 +272,11 @@ def add_coupons(store_ids: list[int], rows: list[dict]) -> int:
                 values = _coupon_values(r)
                 if values not in have:
                     have.add(values)
-                    c.execute(_INSERT_COUPON, (sid, *values))
+                    c.execute(_INSERT_COUPON, (sid, *values, r.get("source")))
                     added += 1
     return added
+
+
+def delete_coupons(ids: list[int]) -> None:
+    with connect() as c:
+        c.executemany("DELETE FROM coupons WHERE id = ?", [(i,) for i in ids])

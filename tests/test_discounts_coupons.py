@@ -144,6 +144,30 @@ def test_parse_nested_json_and_bare_amounts():
     assert [(c["amount"], c["percent"], c["min_spend"]) for c in found] == [(0.5, False, 0), (20.0, True, 5.0)]
 
 
+@pytest.mark.parametrize("text,terms,expected", [
+    ("$4.00 OFF when you buy ONE(1) Example Cereal. Valid on 10 oz or larger.", "$4.00 OFF When Buy 1 Limit 1", False),
+    ("6-count.", "$0.50 off", False), ("Gluten free. Limit 1.", "$0.75 off Limit 1", False),
+    ("$1 off when you buy TWO (2)", "", True), ("13 oz.", "$1.00 off When Buy 2", True),
+    ("Buy one get one 50% off", "", True), ("$2 off any 3", "", True), ("Must buy 10 items", "", True),
+])
+def test_only_real_extra_terms_are_flagged(text, terms, expected):
+    data = json.dumps([{"title": "X", "offer": "$1.00 off", "description": text, "terms": terms}]).encode()
+    assert coupons.parse("s.json", data)[0][0]["conditional"] is expected
+
+
+def test_real_safeway_export_shape():
+    data = json.dumps({"store": "Safeway", "exported_at": "2026-11-28T22:40:00+00:00", "coupons": [
+        {"title": "Example Paper Towels", "offer": "$0.50 off", "description": "6-count.", "terms": "$0.50 off",
+         "expires": "1797361200000"},
+        {"title": "Example Peanut Butter", "offer": "$0.75 off", "description": "16-oz. Limit 1.",
+         "terms": "$0.75 off Limit 1", "expires": "1795978800000"}]}).encode()
+    found, skipped = coupons.parse("safeway.json", data)
+    assert skipped == 0
+    assert [(c["amount"], c["percent"], c["min_spend"], c["expires"], c["conditional"], c["whole_order"])
+            for c in found] == [(0.5, False, 0, "2026-12-15", False, False), (0.75, False, 0, "2026-11-29", False, False)]
+    assert coupons.match_item(found[1]["description"], ["peanut butter 16oz"]) == "peanut butter 16oz"
+
+
 @pytest.mark.parametrize("name,data", [("a.json", b"{bad"), ("a.csv", b""), ("a.json", b"[]"),
                                        ("a.csv", b"x" * (coupons.MAX_BYTES + 1))])
 def test_bad_files_give_a_readable_error(name, data):
