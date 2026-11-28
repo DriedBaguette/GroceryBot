@@ -1,0 +1,10 @@
+[theme]
+# Light by default. Dark is still available from the ⋮ menu → Settings → Theme.
+base = "light"
+
+[client]
+# Hides the developer-only "Deploy" button and menu items, which take up room on a phone.
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false

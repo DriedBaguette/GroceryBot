@@ -40,6 +40,25 @@ store search (OpenStreetMap), and driving distances/routes (OSRM).
 5. **Coupons** – item coupons or whole-order deals ("$10 off $75").
 6. **Plan** – click *Find the cheapest plan*.
 
+## Using it on your phone
+
+The app runs on your PC, and your phone opens it in its browser over your home Wi-Fi.
+
+1. Start the app on the PC (`.\run.ps1`) and leave it running.
+2. Open the sidebar (`»` at the top left) and scan the **Open on your phone** QR code, or type the
+   address shown there (like `http://192.168.1.33:8501`) into your phone's browser.
+3. If the phone can't connect, Windows Firewall is blocking it. Allow the app on private networks once,
+   from an **administrator** PowerShell:
+
+   ```powershell
+   New-NetFirewallRule -DisplayName "GroceryBot (Streamlit)" -Direction Inbound -Protocol TCP -LocalPort 8501 -Action Allow -Profile Private
+   ```
+
+   Your Wi-Fi must be set to *Private* in Windows network settings. Anyone on your Wi-Fi can open the
+   app too, so don't do this on public Wi-Fi.
+
+Tip: in your phone's browser, use *Add to Home Screen* to get an app icon.
+
 ## How the optimizer works
 
 `grocery/optimizer.py` tries every combination of up to *max stores*, and for each store whether you

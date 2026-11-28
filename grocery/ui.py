@@ -73,6 +73,62 @@ def kroger_client() -> KrogerClient | None:
     return st.session_state.kroger
 
 
+# ---------- phone / small-screen support ----------
+_MOBILE_CSS = """
+<style>
+@media (max-width: 640px) {
+  [data-testid="stMainBlockContainer"] { padding: 2.5rem 0.75rem 3rem; }
+  h1 { font-size: 1.6rem !important; }
+  h2, h3 { font-size: 1.2rem !important; }
+  [data-testid="stMetricValue"] { font-size: 1.3rem; }
+  [data-testid="stMetricLabel"] p { font-size: 0.8rem; }
+  /* Bigger tap targets */
+  button[kind] { min-height: 2.75rem; }
+}
+</style>
+"""
+
+
+def mobile_css() -> None:
+    """Tighter spacing and smaller headings on phone-sized screens."""
+    st.html(_MOBILE_CSS)
+
+
+def lan_url() -> str | None:
+    """The address other devices on your Wi-Fi can open, e.g. http://192.168.1.20:8501."""
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))  # no packet is sent; this just picks the outgoing interface
+            ip = s.getsockname()[0]
+    except OSError:
+        return None
+    if ip.startswith("127."):
+        return None
+    return f"http://{ip}:{st.get_option('server.port')}"
+
+
+def phone_access() -> None:
+    """Sidebar box with the URL and a QR code for opening the app on a phone."""
+    url = lan_url()
+    st.markdown("**📱 Open on your phone**")
+    if not url:
+        st.caption("Connect this PC to Wi-Fi or Ethernet to use the app from your phone.")
+        return
+    try:
+        import io
+
+        import segno
+        png = io.BytesIO()
+        segno.make(url).save(png, kind="png", scale=6, border=2)
+        st.image(png.getvalue(), width=180)
+    except ImportError:
+        pass
+    st.code(url, language=None)
+    st.caption("Scan with your phone's camera while it's on the same Wi-Fi as this PC. "
+               "This PC has to stay on with the app running.")
+
+
 # ---------- small helpers ----------
 def store_label(s: dict) -> str:
     return f"{s['name']} #{s['id']}"

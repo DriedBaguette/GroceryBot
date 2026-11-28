@@ -12,12 +12,14 @@ import streamlit as st
 from grocery import db, geo
 from grocery.kroger import KrogerClient, KrogerError
 from grocery.optimizer import MAX_STORES, Delivery, Store, TripCosts, optimize
-from grocery.ui import (car_picker, cost_per_mile, gas_fetch_button, kroger_client, load_env, pick_and_add,
-                        road_matrix, road_path, save_home, search_center, setting, show_vehicle, store_label)
+from grocery.ui import (car_picker, cost_per_mile, gas_fetch_button, kroger_client, load_env, mobile_css,
+                        phone_access, pick_and_add, road_matrix, road_path, save_home, search_center, setting,
+                        show_vehicle, store_label)
 from grocery.wizard import render_wizard
 
 load_env()
 st.set_page_config(page_title="Grocery Run Optimizer", page_icon="🛒", layout="wide")
+mobile_css()
 db.init_db()
 
 
@@ -102,13 +104,13 @@ def render_plan():
         st.success(f"Saves **${one_stop.total - best.total:.2f}** vs. the best single store "
                    f"({one_stop.summary}, ${one_stop.total:.2f}).")
 
-    c = st.columns(6)
-    c[0].metric("Groceries", f"${best.shelf_cost:.2f}")
-    c[1].metric("Coupons", f"-${best.coupon_savings:.2f}")
-    c[2].metric("Fuel", f"${best.fuel_cost:.2f}")
-    c[3].metric("Delivery", f"${best.delivery_cost:.2f}")
-    c[4].metric("Time cost", f"${best.time_cost:.2f}")
-    c[5].metric(f"Driving · {best.drive_minutes:.0f} min", f"{best.miles:.1f} mi")
+    # A wrapping row: six across on a PC, two or three per line on a phone.
+    with st.container(horizontal=True, gap="medium"):
+        for label, value in [("Groceries", f"${best.shelf_cost:.2f}"), ("Coupons", f"-${best.coupon_savings:.2f}"),
+                             ("Fuel", f"${best.fuel_cost:.2f}"), ("Delivery", f"${best.delivery_cost:.2f}"),
+                             ("Time cost", f"${best.time_cost:.2f}"),
+                             (f"Driving · {best.drive_minutes:.0f} min", f"{best.miles:.1f} mi")]:
+            st.metric(label, value, width="content")
 
     left, right = st.columns([1, 1])
     with left:
@@ -139,10 +141,13 @@ def render_visit(title, address, v):
     with st.expander(f"{title} — ${v.subtotal - v.order_coupon + v.delivery_cost:.2f}", expanded=True):
         if address:
             st.caption(address)
-        st.dataframe(pd.DataFrame([{
-            "Item": ln.item, "Qty": ln.qty, "Each": f"${ln.unit_price:.2f}",
-            "Coupon": f"-${ln.coupon:.2f}" if ln.coupon else "", "Line": f"${ln.cost:.2f}",
-        } for ln in v.lines]), hide_index=True)
+        df = pd.DataFrame([{
+            "Item": ln.item, "Qty": f"{ln.qty:g}", "Each": f"${ln.unit_price:.2f}",
+            "Coupon": f"-${ln.coupon:.2f}" if ln.coupon else "", "Total": f"${ln.cost:.2f}",
+        } for ln in v.lines])
+        if not any(ln.coupon for ln in v.lines):
+            df = df.drop(columns="Coupon")  # one less column to scroll past on a phone
+        st.dataframe(df, hide_index=True)
         if v.order_coupon:
             st.write(f"Order coupon: -${v.order_coupon:.2f}")
         if v.delivery_cost:
@@ -166,7 +171,12 @@ def render_map(home, plan, by_id):
     lats = [m["lat"] for m in markers]
     lons = [m["lon"] for m in markers]
     view = pdk.ViewState(latitude=sum(lats) / len(lats), longitude=sum(lons) / len(lons), zoom=11)
-    st.pydeck_chart(pdk.Deck(layers=layers, initial_view_state=view, tooltip={"text": "{label}"}))
+    # scrollZoom off so scrolling the page (mouse wheel or a finger on a phone) doesn't get stuck zooming the
+    # map; use the +/- buttons or pinch to zoom.
+    deck = pdk.Deck(layers=layers, initial_view_state=view, tooltip={"text": "{label}"}, map_style="light",
+                    views=[pdk.View("MapView", controller={"scrollZoom": False, "dragPan": True,
+                                                           "touchZoom": True, "doubleClickZoom": True})])
+    st.pydeck_chart(deck, height=380)
 
 
 # =====================================================================
@@ -214,7 +224,7 @@ def render_stores():
     c1, c2 = st.columns([1, 3])
     zip_code = c1.text_input("Search near ZIP", value=setting("zip"), max_chars=5, key="store_search_zip")
     c2.caption("Defaults to your home ZIP. Change it to find stores somewhere else.")
-    t1, t2, t3 = st.tabs(["QFC / Fred Meyer (Kroger API)", "Other stores nearby (OpenStreetMap)", "Add by address"])
+    t1, t2, t3 = st.tabs(["QFC / Fred Meyer", "Other nearby stores", "Add by address"])
     with t1:
         client = kroger_client()
         if not client:
@@ -275,7 +285,7 @@ def render_stores():
     edited = st.data_editor(
         df, hide_index=True, key="stores_editor", disabled=["id"],
         column_config={
-            "id": st.column_config.NumberColumn("ID", width="small"),
+            "id": None,  # hidden, but still returned so Save knows which row is which
             "enabled": st.column_config.CheckboxColumn("Use"),
             "delivery_available": st.column_config.CheckboxColumn("Delivery?"),
             "delivery_fee": st.column_config.NumberColumn("Delivery $", format="$%.2f", min_value=0),
@@ -497,6 +507,8 @@ if not setting("setup_complete"):
     render_wizard()
 else:
     with st.sidebar:
+        phone_access()
+        st.divider()
         st.caption("Change your home, car, stores or keys step by step.")
         if st.button("Run setup again"):
             db.set_setting("setup_complete", False)

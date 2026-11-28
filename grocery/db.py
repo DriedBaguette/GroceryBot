@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent.parent / "data" / "grocery.db"
+# GROCERY_DB lets you point at a different database (e.g. a throwaway one for testing).
+DB_PATH = Path(os.getenv("GROCERY_DB") or Path(__file__).resolve().parent.parent / "data" / "grocery.db")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stores (

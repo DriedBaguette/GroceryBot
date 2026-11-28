@@ -37,18 +37,18 @@ def render_wizard() -> None:
     locked, on_next = RENDERERS[step]()
 
     st.divider()
-    c1, c2, _ = st.columns([1, 1, 4])
-    if step > 0 and c1.button("← Back", key="wiz_back"):
-        _go(step - 1)
-    if step < len(STEPS) - 1:
-        if c2.button("Next →", type="primary", disabled=bool(locked), key="wiz_next"):
+    err = None
+    with st.container(horizontal=True):  # stays side by side on a phone, unlike st.columns
+        if step > 0 and st.button("← Back", key="wiz_back"):
+            _go(step - 1)
+        if step < len(STEPS) - 1 and st.button("Next →", type="primary", disabled=bool(locked), key="wiz_next"):
             err = on_next() if on_next else None
-            if err:
-                st.error(err)
-            else:
+            if not err:
                 _go(step + 1)
-        if locked:
-            st.caption(f"🔒 To continue: {locked}")
+    if err:
+        st.error(err)
+    if locked and step < len(STEPS) - 1:
+        st.caption(f"🔒 To continue: {locked}")
 
 
 # ---------------------------------------------------------------- steps
@@ -170,7 +170,7 @@ def step_stores() -> StepResult:
     zip_code = c1.text_input("Search near ZIP", value=setting("zip") or "", max_chars=5, key="wiz_search_zip",
                              help="Defaults to your home ZIP. Change it to find stores somewhere else, e.g. Lynnwood 98036.")
     radius = c2.slider("Search radius (miles)", 1, 25, 5, key="wiz_r")
-    t1, t2, t3 = st.tabs(["Grocery stores", "QFC / Fred Meyer (Kroger prices)", "Add by address"])
+    t1, t2, t3 = st.tabs(["Grocery stores", "QFC / Fred Meyer", "Add by address"])
     with t1:
         if st.button("Search", key="wiz_osm_go"):
             with st.spinner("Searching OpenStreetMap…"):
@@ -213,11 +213,12 @@ def step_stores() -> StepResult:
     stores = db.list_stores()
     st.markdown(f"**Your stores ({len(stores)})**")
     for s in stores:
-        c1, c2 = st.columns([6, 1])
-        c1.write(f"{s['name']} — {s['address'] or ''}" + (" · Kroger prices" if s["kroger_location_id"] else ""))
-        if c2.button("Remove", key=f"wiz_rm_{s['id']}"):
-            db.delete_store(s["id"])
-            st.rerun()
+        with st.container(horizontal=True, vertical_alignment="center", wrap=False):
+            st.markdown(f"{s['name']} — {s['address'] or ''}" + (" · Kroger prices" if s["kroger_location_id"] else ""),
+                        width="stretch")
+            if st.button("✕", key=f"wiz_rm_{s['id']}", help="Remove this store"):
+                db.delete_store(s["id"])
+                st.rerun()
     st.caption("Delivery fees for each store can be set later on the Stores tab.")
     return (None if stores else "add at least one store."), None
 
