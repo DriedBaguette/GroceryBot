@@ -688,7 +688,7 @@ def review_coupons(by_id, sid, found, skipped, key, source=None):
         table, hide_index=True, key=f"coupon_pick_{sid}_{key}_{bool(show_all)}",
         disabled=["description", "deal", "expires"],
         column_config={
-            "add": st.column_config.CheckboxColumn("Add", width=50),
+            "add": st.column_config.CheckboxColumn("Add", width=70),
             "description": st.column_config.TextColumn("Coupon", width=170),
             "deal": st.column_config.TextColumn("Deal", width=100),
             "item": st.column_config.SelectboxColumn("Item", options=[coupons.WHOLE] + list_items),
