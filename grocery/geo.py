@@ -1,18 +1,23 @@
 """Geocoding, store discovery, driving distances and map links.
 
-Uses free OpenStreetMap services (Nominatim, Overpass) and the public OSRM router.
+Uses the US Census geocoder, Zippopotam (ZIPs), free OpenStreetMap services (Nominatim, Photon,
+Overpass) and the public OSRM router.
 They're fine for light personal use; each has a fair-use policy, so don't hammer them.
 """
 from __future__ import annotations
 
 import math
+import re
 import time
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import requests
 
 UA = {"User-Agent": "personal-grocery-optimizer/0.1"}
 NOMINATIM = "https://nominatim.openstreetmap.org/search"
+CENSUS = "https://geocoding.geo.census.gov/geocoder/locations/onelineaddress"
+ZIPPOPOTAM = "https://api.zippopotam.us/us"
+PHOTON = "https://photon.komoot.io"
 OVERPASS = "https://overpass-api.de/api/interpreter"
 OSRM = "https://router.project-osrm.org"
 TIMEOUT = 30
@@ -27,25 +32,93 @@ def _nominatim(params: dict) -> list[dict]:
         time.sleep(wait)
     _last_nominatim = time.time()
     r = requests.get(NOMINATIM, params={"format": "jsonv2", "countrycodes": "us", **params}, headers=UA,
-                     timeout=TIMEOUT)
+                     timeout=15)
     r.raise_for_status()
     return r.json()
 
 
-def geocode(address: str) -> dict | None:
-    """Return {'lat', 'lon', 'display_name'} or None."""
-    rows = _nominatim({"q": address, "limit": 1})
+def _first(lookups) -> dict | None:
+    """Try lookups in order and return the first match.
+
+    Any one service may be down or refuse a hosted server (shared addresses get rate-limited), so an
+    error just moves on to the next. Raises only if every one of them failed.
+    """
+    errors, answered = [], False
+    for fn in lookups:
+        try:
+            found = fn()
+        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as e:
+            errors.append(f"{fn.__name__.strip('_')}: {type(e).__name__}")
+            continue
+        answered = True
+        if found:
+            return found
+    if not answered:
+        raise requests.RequestException("no lookup service is reachable right now (" + ", ".join(errors) + ")")
+    return None
+
+
+def _get(url: str, params: dict | None = None) -> dict:
+    r = requests.get(url, params=params, headers=UA, timeout=15)
+    r.raise_for_status()
+    return r.json()
+
+
+def _nominatim_one(params: dict) -> dict | None:
+    rows = _nominatim({**params, "limit": 1})
     if not rows:
         return None
     return {"lat": float(rows[0]["lat"]), "lon": float(rows[0]["lon"]), "display_name": rows[0]["display_name"]}
+
+
+def geocode(address: str) -> dict | None:
+    """Return {'lat', 'lon', 'display_name'} or None."""
+    address = address.strip()
+
+    def census():
+        matches = _get(CENSUS, {"address": address, "benchmark": "Public_AR_Current",
+                                "format": "json"})["result"]["addressMatches"]
+        if not matches:
+            return None
+        c = matches[0]["coordinates"]
+        return {"lat": float(c["y"]), "lon": float(c["x"]), "display_name": matches[0]["matchedAddress"]}
+
+    def nominatim():
+        return _nominatim_one({"q": address})
+
+    def photon():
+        house = re.match(r"\d+", address)
+        for f in _get(f"{PHOTON}/api/", {"q": address, "limit": 5})["features"]:
+            p = f["properties"]
+            # Photon guesses when unsure, so a street address must match on the house number.
+            if p.get("countrycode") != "US" or (house and p.get("housenumber") != house.group()):
+                continue
+            lon, lat = f["geometry"]["coordinates"]
+            street = " ".join(x for x in (p.get("housenumber"), p.get("street")) if x)
+            name = ", ".join(x for x in (p.get("name"), street, p.get("city"), p.get("state"), p.get("postcode")) if x)
+            return {"lat": float(lat), "lon": float(lon), "display_name": name}
+        return None
+
+    return _first([census, nominatim, photon])
 
 
 def geocode_zip(zip_code: str) -> dict | None:
     """Center of a US ZIP code."""
-    rows = _nominatim({"postalcode": zip_code.strip(), "limit": 1})
-    if not rows:
-        return None
-    return {"lat": float(rows[0]["lat"]), "lon": float(rows[0]["lon"]), "display_name": rows[0]["display_name"]}
+    zip_code = zip_code.strip()
+
+    def zippopotam():
+        r = requests.get(f"{ZIPPOPOTAM}/{quote(zip_code, safe='')}", headers=UA, timeout=15)
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        place = r.json()["places"][0]
+        return {"lat": float(place["latitude"]), "lon": float(place["longitude"]),
+                "display_name": f"{place['place name']}, {place['state']}, {zip_code}"}
+
+    def nominatim():
+        return _nominatim_one({"postalcode": zip_code})
+
+    return _first([zippopotam, nominatim])
 
 
 def _store(name, brand, street, city, plat, plon, lat, lon) -> dict:
@@ -63,13 +136,35 @@ def _store(name, brand, street, city, plat, plon, lat, lon) -> dict:
 def find_grocery_stores(lat: float, lon: float, radius_miles: float = 5) -> list[dict]:
     """Supermarkets and warehouse clubs (e.g. Costco) near a point, from OpenStreetMap.
 
-    Tries the Overpass API first (most complete); it's often overloaded, so falls back to Nominatim.
+    Tries the Overpass API first (most complete); it's often overloaded, so falls back to Photon, then Nominatim.
     """
-    try:
-        out = _overpass_stores(lat, lon, radius_miles)
-    except (requests.RequestException, ValueError):
-        out = _nominatim_stores(lat, lon, radius_miles)
+    def overpass():
+        return _overpass_stores(lat, lon, radius_miles)
+
+    def photon():
+        return _photon_stores(lat, lon, radius_miles)
+
+    def nominatim():
+        return _nominatim_stores(lat, lon, radius_miles)
+
+    out = _first([overpass, photon, nominatim]) or []
     out.sort(key=lambda s: s["miles_away"])
+    return out
+
+
+def _photon_stores(lat: float, lon: float, radius_miles: float) -> list[dict]:
+    out = []
+    for tag in ("shop:supermarket", "shop:wholesale"):
+        for f in _get(f"{PHOTON}/reverse", {"lat": lat, "lon": lon, "radius": radius_miles * 1.60934,
+                                            "limit": 50, "osm_tag": tag})["features"]:
+            p = f["properties"]
+            if not p.get("name"):
+                continue
+            plon, plat = f["geometry"]["coordinates"]
+            street = " ".join(x for x in (p.get("housenumber"), p.get("street")) if x)
+            s = _store(p["name"], p["name"], street, p.get("city"), plat, plon, lat, lon)
+            if s["miles_away"] <= radius_miles:
+                out.append(s)
     return out
 
 

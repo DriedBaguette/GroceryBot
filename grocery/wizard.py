@@ -120,6 +120,8 @@ def step_home() -> StepResult:
     st.subheader("Where do your trips start?")
     st.write(f"Used only to calculate driving distances, and saved {where_saved()}. "
              "A ZIP code is enough; add your street address for more accurate distances.")
+    st.caption("To find it, the app sends what you type to free lookup services (US Census Bureau, OpenStreetMap), "
+               "and its coordinates to the OSRM routing service.")
     home = setting("home") or {}
     zip_code = st.text_input("ZIP code", value=setting("zip") or "", max_chars=5, placeholder="98028", key="wiz_zip")
     street = st.text_input("Street address (optional)", value=home.get("street", ""),

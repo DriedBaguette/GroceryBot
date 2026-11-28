@@ -24,8 +24,8 @@ The app opens at http://localhost:8501.
 | `KROGER_CLIENT_ID` / `KROGER_CLIENT_SECRET` | Finding QFC / Fred Meyer stores and pulling their live prices (incl. sale prices) | https://developer.kroger.com — create an app with the `product.compact` scope |
 | `EIA_API_KEY` | One-click weekly Seattle gas price | https://www.eia.gov/opendata/register.php |
 
-No key needed for: car MPG (EPA fueleconomy.gov), VIN decoding (NHTSA), address lookup and
-store search (OpenStreetMap), and driving distances/routes (OSRM).
+No key needed for: car MPG (EPA fueleconomy.gov), VIN decoding (NHTSA), address lookup
+(US Census Bureau, Zippopotam, OpenStreetMap), store search (OpenStreetMap), and driving distances/routes (OSRM).
 
 ## Using it
 
