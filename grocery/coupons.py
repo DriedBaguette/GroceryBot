@@ -179,15 +179,25 @@ def parse(name: str, data: bytes) -> tuple[list[dict], int]:
     return out, skipped
 
 
-def _words(text: str) -> set[str]:
-    words = {w for w in _WORD.findall(text.lower()) if w not in _UNITS and len(w) > 1}
-    return {w[:-1] if w.endswith("s") and not w.endswith("ss") and len(w) > 3 else w for w in words}
+def _singular(w: str) -> str:
+    if len(w) > 4 and w.endswith("oes"):
+        return w[:-2]  # potatoes
+    if len(w) > 4 and w.endswith(("shes", "ches", "xes")):
+        return w[:-2]  # radishes
+    if w.endswith("s") and not w.endswith("ss") and len(w) > 3:
+        w = w[:-1]
+    return w[:-2] + "y" if len(w) > 3 and w.endswith("ie") else w  # berries, cookie
+
+
+def words(text: str) -> set[str]:
+    """The meaningful words in a name, singular and without sizes."""
+    return {_singular(w) for w in _WORD.findall(text.lower()) if w not in _UNITS and len(w) > 1}
 
 
 def match_item(text: str, items: list[str]) -> str | None:
     """The shopping-list item whose words all appear in the coupon text (most specific wins)."""
-    have = _words(text)
-    hits = [(len(_words(it)), it) for it in items if _words(it) and _words(it) <= have]
+    have = words(text)
+    hits = [(len(words(it)), it) for it in items if words(it) and words(it) <= have]
     return max(hits)[1] if hits else None
 
 
