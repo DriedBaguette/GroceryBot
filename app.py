@@ -11,7 +11,7 @@ import streamlit as st
 
 from grocery import autocoupon, autoprice, cloud, coupons, db, geo
 from grocery.kroger import KrogerClient, KrogerError
-from grocery.optimizer import MAX_STORES, Coupon, Delivery, Store, TripCosts, optimize
+from grocery.optimizer import MAX_STORES, Coupon, Delivery, Special, Store, TripCosts, optimize
 from grocery.ui import (car_picker, cost_per_mile, gas_fetch_button, gas_price_box, kroger_client, load_env,
                         mobile_css, on_streamlit_cloud, phone_access, pick_and_add, require_password, road_matrix, road_path,
                         save_home, search_center, setting, show_vehicle, start_storage, store_label, sync_status)
@@ -51,8 +51,16 @@ def build_inputs(bot=None):
     for sid, chosen in (bot["use"].items() if bot else ()):
         for c in chosen:
             item_coupons[sid][c["item"]].append(Coupon(c["amount"], 0, c["percent"], info=c))
-    # Only consider stores that sell something on the list.
-    store_rows = [s for s in store_rows if any(it in prices[s["id"]] for it in items)]
+    for sid, chosen in (bot["specials"].items() if bot else ()):
+        for c in chosen:
+            n = 4 if c["per_lb"] else 1  # by weight: a quarter pound at a time
+            limit = None if c["limit"] is None else c["limit"] * n // c["count"]
+            item_coupons[sid][c["item"]].append(Special(0, info=c, price=c["price"] / n, pack=c["pack"] * c["count"] / n,
+                                                        limit=limit, loose=c["loose"]))
+    # Only consider stores that sell something on the list. One with nothing but special prices fills a spare place.
+    sells = [s for s in store_rows if any(it in prices[s["id"]] for it in items)]
+    only_special = [s for s in store_rows if s not in sells and bot and bot["specials"].get(s["id"])]
+    store_rows = sells + only_special[:max(0, MAX_STORES - len(sells))]
     stores = []
     for s in store_rows:
         d = None
@@ -97,8 +105,11 @@ def render_plan():
     else:
         # Once a day, bring QFC / Fred Meyer prices up to date first.
         pull_prices(force=False)
-        bot = read_bot_coupons(list(items), [s["id"] for s in store_rows], fresh=not again)
+        bot = read_bot_coupons(list(items), fresh=not again)
         items, store_rows, stores = build_inputs(bot)
+        if len(stores) > MAX_STORES:  # pulling prices can add stores
+            st.error(f"{len(stores)} stores have prices for your list. Turn some off on the Stores tab (max {MAX_STORES}).")
+            return
         points = tuple([(home["lat"], home["lon"])] + [(s["lat"], s["lon"]) for s in store_rows])
         with st.spinner("Getting driving distances and checking every combination…"):
             miles, minutes, real = road_matrix(points)
@@ -181,9 +192,9 @@ def render_visit(title, address, v):
             st.write(f"Delivery fees + tip: ${v.delivery_cost:.2f}")
 
 
-def read_bot_coupons(items, store_ids, fresh):
+def read_bot_coupons(items, fresh):
     """The bot's coupon lists: which to use per store, which deals are current per store, and any problems."""
-    out = {"use": {}, "current": {}, "notes": []}
+    out = {"use": {}, "specials": {}, "current": {}, "notes": []}
     if not cloud.enabled() or not setting("auto_coupons"):
         return out
     if fresh:
@@ -200,7 +211,7 @@ def read_bot_coupons(items, store_ids, fresh):
             lists[path] = None
             try:
                 data = bot_file(path)
-                found = coupons.parse(path, data)[0] if data else None
+                found = (coupons.parse(path, data)[0], coupons.specials(path, data)) if data else None
                 age = coupons.exported_age_days(data) if data else None
                 if found is not None and age is not None and age <= coupons.STALE_DAYS:
                     lists[path] = found
@@ -209,9 +220,10 @@ def read_bot_coupons(items, store_ids, fresh):
             except (requests.RequestException, ValueError):
                 out["notes"].append(f"Couldn't read your {s['chain']} bot's coupons, so this plan leaves them out.")
         if lists[path] is not None:
-            out["current"][s["id"]] = {coupons.same_deal(c) for c in lists[path]}
-            if s["id"] in store_ids:
-                out["use"][s["id"]] = autocoupon.choose(lists[path], items, products[s["id"]], skip)
+            plain, special = lists[path]
+            out["current"][s["id"]] = {coupons.same_deal(c) for c in plain}
+            out["use"][s["id"]] = autocoupon.choose(plain, items, products[s["id"]], skip)
+            out["specials"][s["id"]] = autocoupon.choose_specials(special, items, skip)
     return out
 
 
@@ -221,11 +233,24 @@ def render_used_coupons(plan):
     if not used:
         return
     st.markdown(f"**Coupons used from your bot ({len(used)})**")
-    if any(ln.coupon_info["check"] for _, ln in used):
+    checks = {ln.coupon_info["check"] for _, ln in used}
+    if autocoupon.CHECK_BRAND in checks:
         st.caption("⚠️ You typed this price in, so check the coupon is for the brand you'd buy.")
-    table = pd.DataFrame([{"use": True, "item": ln.item, "deal": f"-${ln.coupon:.2f}",
-                           "coupon": ("⚠️ " if ln.coupon_info["check"] else "") + ln.coupon_info["description"],
-                           "store": name} for name, ln in used])
+    if "check size" in checks:
+        st.caption("⚠️ Special prices can be for another size than on your list; check it's one you'd buy.")
+    special = [ln for _, ln in used if "price" in ln.coupon_info]
+    if special:
+        st.caption("Special prices are for the brand named. They can differ between stores of a chain.")
+
+    def saves(ln):
+        return f"-${ln.coupon:.2f}" if ln.coupon > 0.004 else "sets price"
+
+    def what(ln):
+        c = ln.coupon_info
+        offer = autocoupon.special_label(c, ln.packs) + ": " if "price" in c else ""
+        return ("⚠️ " if c["check"] else "") + offer + c["description"]
+    table = pd.DataFrame([{"use": True, "item": ln.item, "deal": saves(ln), "coupon": what(ln), "store": name}
+                          for name, ln in used])
     edited = st.data_editor(
         table, hide_index=True, disabled=["item", "deal", "coupon", "store"],
         key="used_coupons_" + "_".join(ln.coupon_info["key"] for _, ln in used),
@@ -787,6 +812,7 @@ def render_bot_coupons(by_id, sid, mine):
             st.caption("Your bot hasn't sent a coupon list yet.")
             return
         found, skipped = coupons.parse(path, data)
+        special = coupons.specials(path, data)
     except (requests.RequestException, ValueError):
         st.warning("Couldn't read your bot's coupon list right now.")
         return
@@ -818,7 +844,14 @@ def render_bot_coupons(by_id, sid, mine):
     if auto:
         st.caption("Plain item coupons below are already used when you plan. Tick only ones with extra terms "
                    "(⚠️), whole-order deals, or ones it missed.")
-    review_coupons(by_id, sid, new, skipped, f"bot_{st.session_state.get('coupon_version', 0)}", source="bot")
+        matched = autocoupon.choose_specials(special, [r["item"] for r in db.get_shopping_list()], set(skipped_keys))
+        if matched:
+            with st.expander(f"Special prices for your list ({len(matched)})"):
+                st.caption("Plans use these when they beat the regular price. ⚠️ means check the size.")
+                st.dataframe(pd.DataFrame([{"Item": s["item"], "Price": autocoupon.special_label(s),
+                                            "Coupon": ("⚠️ " if s["check"] else "") + s["description"],
+                                            "Expires": s["expires"]} for s in matched]), hide_index=True)
+    review_coupons(by_id, sid, new, skipped - (len(special) if auto else 0), f"bot_{st.session_state.get('coupon_version', 0)}", source="bot")
 
 
 def same_chain(by_id, sid) -> list[int]:
@@ -855,7 +888,7 @@ def review_coupons(by_id, sid, found, skipped, key, source=None):
     if len(found) > len(live):
         parts.append(f"{len(found) - len(live)} expired.")
     if skipped:
-        parts.append(f"{skipped} skipped (not a simple $ or % off, such as a special price).")
+        parts.append(f"{skipped} skipped (not a simple $ or % off).")
     st.markdown(" ".join(parts))
 
     show_all = len(live) > len(matched) and st.toggle("Show the ones that don't match too", key=f"coupon_all_{sid}_{source}")
