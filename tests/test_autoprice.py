@@ -148,3 +148,51 @@ def test_button_fills_prices_then_plan_works(monkeypatch, tmp_path):
     next(b for b in at.button if b.label == "Find the cheapest plan").click().run()
     assert not at.exception
     assert any(h.value == "Best plan: $9.50" for h in at.subheader)
+
+
+def loc(lid, chain, lat, name="x", lon=-122.2):
+    return {"kroger_location_id": lid, "chain": chain, "name": name, "lat": lat, "lon": lon, "address": ""}
+
+
+def test_stores_added_by_address_are_linked_to_kroger():
+    def store(i, chain, lat, lid=None):
+        return {"id": i, "chain": chain, "lat": lat, "lon": -122.2, "kroger_location_id": lid}
+    stores = [store(1, "QFC", 47.700), store(2, "Fred Meyer", 47.750), store(3, "Safeway", 47.700), store(4, "QFC", 47.9),
+              store(5, "QFC", 47.8, "taken")]
+    locs = [loc("q1", "QFC", 47.7005), loc("fuel", "FRED MEYER", 47.750, "Fred Meyer Fuel Center"),
+            loc("f1", "FRED", 47.7502), loc("taken", "QFC", 47.8)]
+    assert ap.link(stores, locs) == {1: "q1", 2: "f1"}
+    assert ap.link([store(1, "QFC", 47.700), store(2, "QFC", 47.7004)], [loc("q1", "QFC", 47.7003)]) == {2: "q1"}
+
+
+class LinkFake:
+    def _get_token(self):
+        pass
+
+    def find_locations(self, zip_code, radius, limit):
+        return [loc("L1", "QFC", 47.8)]
+
+    def search_products(self, term, location, limit):
+        assert location == "L1"
+        return [offer("2% Milk", "1 gal", 3.5)]
+
+
+def test_pull_links_stores_first(monkeypatch, tmp_path):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test.db")
+    monkeypatch.setattr(db, "on_write", [])
+    monkeypatch.setattr("grocery.ui.ENV_PATH", tmp_path / ".env")
+    monkeypatch.setattr("grocery.ui.kroger_client", lambda: LinkFake())
+    for k in ("GROCERY_DATA_REPO", "GROCERY_DATA_TOKEN", "APP_PASSWORD", "EIA_API_KEY"):
+        monkeypatch.setenv(k, "")
+    db.init_db()
+    db.set_setting("setup_complete", True)
+    db.add_store(name="QFC", chain="QFC", lat=47.8, lon=-122.2)
+    db.add_store(name="Far QFC", chain="QFC", lat=48.2, lon=-122.2)
+    db.save_shopping_list([{"item": "milk 1 gal", "qty": 1}])
+    at = AppTest.from_file(APP, default_timeout=30)
+    at.secrets["UNUSED"] = "x"
+    at.run()
+    at.button(key="auto_prices_plan").click().run()
+    assert not at.exception
+    assert {s["name"]: s["kroger_location_id"] for s in db.list_stores()} == {"QFC": "L1", "Far QFC": None}
+    assert [p["price"] for p in db.get_prices()] == [3.5]

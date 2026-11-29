@@ -12,7 +12,10 @@ from . import coupons
 from .autoprice import is_match, parse_size, size_ratio
 
 CHECK_BRAND = "check brand"
-_LOOSE_SIZE = re.compile(r"\d\s*(?:-|\u2013|to)\s*\d|or (?:larger|more|bigger)|limit|select", re.I)
+_LOOSE_SIZE = re.compile(r"\d\s*(?:-|\u2013|to)\s*\d|or (?:larger|more|bigger)", re.I)
+_LIMIT = re.compile(r"limit\s+(?:of\s+)?\d+(?:\s*-?\s*(?:lbs?|ct|oz|ea)\b\.?)?", re.I)
+# Different products that are worded like the plain one, seen in real coupons.
+_NOT_IT = re.compile(r"\bnot butter\b|\bflour\b|\bmac (?:&|and|n) cheese\b|\bbakes?\b|\bshrimp\b", re.I)
 
 
 def key(c: dict) -> str:
@@ -23,11 +26,15 @@ def key(c: dict) -> str:
 def fits(c: dict, item: str, product: str | None) -> str | None:
     """'' if the coupon is for the priced product, CHECK_BRAND if that can't be told, None if it isn't."""
     text = c["description"]
-    if not is_match(item, text):
+    if not is_match(item, text) or any(m.lower() not in item for m in _NOT_IT.findall(text)):
         return None
-    want, have = parse_size(item), {} if _LOOSE_SIZE.search(text) else parse_size(text)
-    ratio = size_ratio(want, have) if want and have else None
+    want, have = parse_size(item), {} if _LOOSE_SIZE.search(text) else parse_size(_LIMIT.sub("", text))
+    ratio = size_ratio(want, have)
     if ratio is not None and not 0.9 <= ratio <= 1.1:
+        return None
+    # Weight and volume can't be compared exactly, but 20 oz is never a gallon.
+    ounces = [s.get("volume") or s.get("weight") for s in (want, have)]
+    if all(ounces) and not 0.5 <= ounces[1] / ounces[0] <= 2:
         return None
     if not product:
         return CHECK_BRAND  # typed-in price, so the brand isn't known

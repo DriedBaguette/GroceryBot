@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 import requests
 
 from .coupons import words
+from .geo import haversine_miles
 from .kroger import KrogerError
 
 MAX_AGE = timedelta(hours=24)
@@ -134,6 +135,35 @@ def search(client, item: str, location_id: str) -> dict | None:
         if second and (not best or second["quality"] == "same size"):
             best = second
     return best
+
+
+def family(chain: str | None) -> str | None:
+    """Which Kroger chain a store is, if any. Kroger itself writes Fred Meyer as FRED or FRED MEYER."""
+    c = (chain or "").strip().lower()
+    return "qfc" if c.startswith(("qfc", "quality food")) else "fred" if c.startswith("fred") else None
+
+
+def link(stores: list[dict], locations: list[dict], max_miles: float = 0.4) -> dict[int, str]:
+    """Match stores added by address to Kroger's own list (same chain, same spot): {store id: Kroger location id}."""
+    taken = {s["kroger_location_id"] for s in stores if s["kroger_location_id"]}
+    pairs = []
+    for s in stores:
+        if s["kroger_location_id"] or s["lat"] is None or not family(s["chain"]):
+            continue
+        for loc in locations:
+            name = (loc["name"] or "").lower()
+            if loc["kroger_location_id"] in taken or loc["lat"] is None or loc["lon"] is None \
+                    or any(w in name for w in ("fuel", "jewel", "pharmacy", "clinic")):
+                continue
+            if family(s["chain"]) in (family(loc["chain"]), family(loc["name"])):
+                miles = haversine_miles(s["lat"], s["lon"], loc["lat"], loc["lon"])
+                if miles <= max_miles:
+                    pairs.append((miles, s["id"], loc["kroger_location_id"]))
+    out: dict[int, str] = {}
+    for _, sid, lid in sorted(pairs):
+        if sid not in out and lid not in out.values():
+            out[sid] = lid
+    return out
 
 
 def due(store_id: int, item: str, row: dict | None, tried: dict, now: datetime, force: bool) -> bool:
