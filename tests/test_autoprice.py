@@ -7,6 +7,7 @@ from streamlit.testing.v1 import AppTest
 from grocery import autoprice as ap
 from grocery import db
 from grocery.kroger import KrogerError
+from grocery.ui import save_grid_edits
 
 APP = str(Path(__file__).resolve().parent.parent / "app.py")
 
@@ -141,7 +142,7 @@ def test_button_fills_prices_then_plan_works(monkeypatch, tmp_path):
     at = AppTest.from_file(APP, default_timeout=30)
     at.secrets["UNUSED"] = "x"
     at.run()
-    at.button(key="auto_prices_plan").click().run()
+    at.button(key="auto_prices_prices").click().run()
     assert not at.exception
     assert {p["item"]: p["price"] for p in db.get_prices()} == {"milk 1 gal": 3.5, "eggs 12ct": 2.5}
     assert any("Filled 2 of 3 prices" in s.value for s in at.success)
@@ -192,7 +193,98 @@ def test_pull_links_stores_first(monkeypatch, tmp_path):
     at = AppTest.from_file(APP, default_timeout=30)
     at.secrets["UNUSED"] = "x"
     at.run()
-    at.button(key="auto_prices_plan").click().run()
+    at.button(key="auto_prices_prices").click().run()
     assert not at.exception
     assert {s["name"]: s["kroger_location_id"] for s in db.list_stores()} == {"QFC": "L1", "Far QFC": None}
     assert [p["price"] for p in db.get_prices()] == [3.5]
+    assert any("Far QFC" in w.value for w in at.warning)
+
+
+@pytest.fixture
+def opened(monkeypatch, tmp_path):
+    """Opens the app with a QFC, a Fake Kroger and no prices. Nothing has been tapped."""
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test.db")
+    monkeypatch.setattr(db, "on_write", [])
+    monkeypatch.setattr("grocery.ui.ENV_PATH", tmp_path / ".env")
+    fake = Fake([offer("2% Milk", "1 gal", 3.5), offer("Grade A Eggs", "12 ct", 2.5)], fail=["tea"])
+    monkeypatch.setattr("grocery.ui.kroger_client", lambda: fake)
+    for k in ("GROCERY_DATA_REPO", "GROCERY_DATA_TOKEN", "APP_PASSWORD", "EIA_API_KEY"):
+        monkeypatch.setenv(k, "")
+    db.init_db()
+    db.set_setting("setup_complete", True)
+    db.add_store(name="QFC", chain="QFC", lat=47.8, lon=-122.2, kroger_location_id="L1")
+    db.save_shopping_list([{"item": "milk 1 gal", "qty": 2}])
+    at = AppTest.from_file(APP, default_timeout=30)
+    at.secrets["UNUSED"] = "x"
+    at.fake = fake
+    return at
+
+
+def prices():
+    return {p["item"]: p["price"] for p in db.get_prices()}
+
+
+def test_prices_fill_in_when_the_app_opens_and_when_the_list_changes(opened):
+    at = opened.run()
+    assert not at.exception
+    assert prices() == {"milk 1 gal": 3.5}
+    n = at.fake.searches
+    at.run()
+    assert at.fake.searches == n  # up to date
+    db.save_shopping_list([{"item": "milk 1 gal", "qty": 2}, {"item": "eggs 12ct", "qty": 1}])
+    at.run()
+    assert prices() == {"milk 1 gal": 3.5, "eggs 12ct": 2.5}
+    assert at.fake.searches == n + 1  # only the new item
+    assert any("Filled 2 of 2 prices" in x.value for x in at.success)
+
+
+def test_typed_prices_are_not_replaced(opened):
+    db.upsert_price(db.list_stores()[0]["id"], "milk 1 gal", 9)
+    opened.run()
+    assert prices() == {"milk 1 gal": 9} and opened.fake.searches == 0
+
+
+def test_failed_lookups_are_not_retried_on_every_tap(opened):
+    db.save_shopping_list([{"item": "tea", "qty": 1}])
+    at = opened.run()
+    assert not at.exception and prices() == {}
+    n = at.fake.searches
+    at.run()
+    at.run()
+    assert at.fake.searches == n
+
+
+def test_stopping_partway_keeps_what_was_found():
+    class Stop(BaseException):
+        pass
+    got = []
+
+    def progress(done, r):
+        got.append(r["item"])
+        raise Stop
+    with pytest.raises(Stop):
+        ap.pull(Fake([offer("2% Milk", "1 gal", 3.5)]), [STORE], ["milk 1 gal", "milk 2 gal"], [], {}, progress=progress)
+    assert got == ["milk 1 gal"]
+
+
+def test_grid_edits_are_saved_once(opened):
+    sid = db.list_stores()[0]["id"]
+    items, cols, saved = ["milk 1 gal"], {"QFC": sid}, {}
+    assert save_grid_edits({0: {"QFC": 4}}, saved, items, cols) == 1
+    assert prices() == {"milk 1 gal": 4}
+    db.upsert_price(sid, "milk 1 gal", 5)  # changed on another device
+    assert save_grid_edits({0: {"QFC": 4}}, saved, items, cols) == 0
+    assert prices() == {"milk 1 gal": 5}
+    assert save_grid_edits({0: {"QFC": None}}, saved, items, cols) == 1
+    assert prices() == {}
+
+
+def test_cleared_price_stays_cleared_until_the_button_is_tapped(opened):
+    at = opened.run()
+    sid = db.list_stores()[0]["id"]
+    save_grid_edits({0: {"QFC": None}}, {}, ["milk 1 gal"], {"QFC": sid})
+    db.save_shopping_list([{"item": "milk 1 gal", "qty": 1}, {"item": "eggs 12ct", "qty": 1}])
+    at.run()
+    assert prices() == {"eggs 12ct": 2.5}
+    at.button(key="auto_prices_prices").click().run()
+    assert prices() == {"milk 1 gal": 3.5, "eggs 12ct": 2.5}
