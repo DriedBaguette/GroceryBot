@@ -179,6 +179,7 @@ def pull(client, stores: list[dict], items: list[str], prices: list[dict], tried
          progress=None) -> list[dict]:
     """Look up every due item. Returns rows: store_id, item, status, and for matches the price and product.
 
+    progress(share done, row) is called after each, so what's found so far can be saved if this is stopped.
     status: 'same size', 'converted', 'no size', 'refreshed' (a product you picked), 'none' or 'error'.
     """
     now = datetime.now()
@@ -211,9 +212,12 @@ def pull(client, stores: list[dict], items: list[str], prices: list[dict], tried
                 "source": "kroger-auto"}
 
     results = []
-    with ThreadPoolExecutor(WORKERS) as pool:
+    pool = ThreadPoolExecutor(WORKERS)
+    try:
         for n, r in enumerate(pool.map(look_up, jobs), 1):
             results.append(r)
             if progress:
-                progress(n / len(jobs))
+                progress(n / len(jobs), r)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return results

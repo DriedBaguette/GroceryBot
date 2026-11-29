@@ -264,6 +264,26 @@ def search_center(zip_code: str) -> tuple[float, float] | None:
     return (g["lat"], g["lon"]) if g else None
 
 
+def save_grid_edits(edits: dict, saved: dict, items: list[str], cols: dict[str, int]) -> int:
+    """Save what was just typed in the price grid. edits: {row: {store label: price}}; saved: edits saved earlier."""
+    n = 0
+    for row, cells in edits.items():
+        for label, value in cells.items():
+            spot = (int(row), label)
+            if label not in cols or (spot in saved and saved[spot] == value):
+                continue
+            saved[spot] = value
+            if value is None:
+                db.delete_price(cols[label], items[int(row)])
+                # Not looked up again by itself, or a wrong match would come straight back.
+                tried = db.get_setting("auto_tried", {}) or {}
+                db.set_setting("auto_tried", {**tried, f"{cols[label]}|{items[int(row)]}": "9999-12-31T00:00:00"})
+            else:
+                db.upsert_price(cols[label], items[int(row)], float(value))
+            n += 1
+    return n
+
+
 # ---------- cached API calls ----------
 @st.cache_data(ttl=86400, show_spinner=False)
 def fe_years():

@@ -14,7 +14,7 @@ from grocery.kroger import KrogerClient, KrogerError
 from grocery.optimizer import MAX_STORES, Coupon, Delivery, Special, Store, TripCosts, optimize
 from grocery.ui import (car_picker, cost_per_mile, gas_fetch_button, gas_price_box, kroger_client, load_env,
                         mobile_css, on_streamlit_cloud, phone_access, pick_and_add, require_password, road_matrix, road_path,
-                        save_home, search_center, setting, show_vehicle, start_storage, store_label, sync_status)
+                        save_grid_edits, save_home, search_center, setting, show_vehicle, start_storage, store_label, sync_status)
 from grocery.wizard import render_wizard
 
 load_env()
@@ -473,9 +473,14 @@ def render_prices():
     client = kroger_client()
     kroger_stores = [s for s in stores if s["kroger_location_id"]]
     if client and any(autoprice.family(s["chain"]) or s["kroger_location_id"] for s in stores):
-        st.subheader("Pull every price automatically")
+        st.subheader("Automatic prices")
         st.caption("Finds each list item at your QFC and Fred Meyer stores and fills in the price. Prices you typed "
-                   "and products you picked yourself are kept. They're also refreshed once a day when you plan.")
+                   "and products you picked yourself are kept. This happens by itself when you open the app, change your "
+                   "list or add a store, and once a day; tap the button to refresh everything now.")
+        missing = [s["name"] for s in stores if autoprice.family(s["chain"]) and not s["kroger_location_id"]]
+        if missing and db.get_setting("kroger_link_tried"):
+            st.warning("Not in Kroger's store list, so their prices can't be pulled: " + ", ".join(missing)
+                       + ". Add them from Stores → QFC / Fred Meyer instead.")
         auto_price_button("prices")
         render_auto_report()
         if kroger_stores:
@@ -484,32 +489,30 @@ def render_prices():
         st.divider()
 
     st.subheader("Price grid")
-    st.caption("Enter the price for one of each item. Leave blank if the store doesn't carry it. "
+    st.caption("Enter the price for one of each item; it's saved as you go. Leave blank if the store doesn't carry it. A price "
+               "you clear stays blank until you tap *Pull all prices*. "
                "Use the sale price if it's on sale; put digital coupons on the Coupons tab. Enter shelf prices: "
                "any discount you set on the Stores tab comes off automatically.")
-    existing = {(p["store_id"], p["item"]): p["price"] for p in db.get_prices()}
     cols = {store_label(s): s["id"] for s in stores}
-    grid = pd.DataFrame({"item": items})
-    for label, sid in cols.items():
-        grid[label] = [existing.get((sid, it)) for it in items]
-    edited = st.data_editor(
-        grid, hide_index=True, key=f"price_grid_{st.session_state.get('price_version', 0)}", disabled=["item"],
+    # The grid starts from the same numbers until they change elsewhere, so typing keeps its place.
+    shows = (st.session_state.get("price_version", 0), items, cols)
+    if st.session_state.get("price_grid_shows") != shows:
+        existing = {(p["store_id"], p["item"]): p["price"] for p in db.get_prices()}
+        grid = pd.DataFrame({"item": items})
+        for label, sid in cols.items():
+            grid[label] = pd.Series([existing.get((sid, it)) for it in items], dtype="float64")
+        st.session_state.update(price_grid_shows=shows, price_grid=grid, price_grid_saved={},
+                                price_grid_n=st.session_state.get("price_grid_n", 0) + 1)
+    key = f"price_grid_{st.session_state.price_grid_n}"
+
+    def save():
+        if save_grid_edits(st.session_state[key]["edited_rows"], st.session_state.price_grid_saved, items, cols):
+            st.session_state.pop("plan_result", None)
+            st.toast("Price saved.")
+    st.data_editor(
+        st.session_state.price_grid, hide_index=True, key=key, disabled=["item"], on_change=save,
         column_config={label: st.column_config.NumberColumn(label, format="$%.2f", min_value=0) for label in cols},
     )
-    if st.button("Save prices", type="primary"):
-        for _, row in edited.iterrows():
-            for label, sid in cols.items():
-                new, old = row[label], existing.get((sid, row["item"]))
-                new = None if pd.isna(new) else float(new)
-                if new == old:
-                    continue
-                if new is None:
-                    db.delete_price(sid, row["item"])
-                else:
-                    db.upsert_price(sid, row["item"], new)
-        st.session_state.price_version = st.session_state.get("price_version", 0) + 1
-        st.session_state.pop("plan_result", None)
-        st.rerun()
 
     render_discount_types(stores)
 
@@ -521,7 +524,7 @@ def render_prices():
         st.dataframe(pd.DataFrame(rows), hide_index=True)
 
 
-def link_kroger_stores(client, force: bool):
+def link_kroger_stores(client, force: bool, place):
     """QFC / Fred Meyer stores added by address need Kroger's store number before prices can be pulled."""
     stores = [s for s in db.list_stores() if not s["kroger_location_id"] and autoprice.family(s["chain"])]
     if not stores or (not force and db.get_setting("kroger_link_tried") == coupons.today()):
@@ -529,52 +532,66 @@ def link_kroger_stores(client, force: bool):
     try:
         found = autoprice.link(db.list_stores(), client.find_locations(setting("zip"), 25, 200))
     except (KrogerError, requests.RequestException) as e:
-        st.warning(f"Couldn't match your QFC / Fred Meyer stores to Kroger's list: {e}")
+        place.warning(f"Couldn't match your QFC / Fred Meyer stores to Kroger's list: {e}")
         return
     for sid, location in found.items():
         db.update_store(sid, kroger_location_id=location)
     db.set_setting("kroger_link_tried", coupons.today())
-    missing = [s["name"] for s in stores if s["id"] not in found and s["enabled"]]
-    if missing:
-        st.warning("Not in Kroger's store list, so their prices can't be pulled: " + ", ".join(missing)
-                   + ". Add them from Stores → QFC / Fred Meyer instead.")
 
 
-def pull_prices(force: bool) -> bool:
+def pull_prices(force: bool, place=None) -> bool:
     """Fill in Kroger prices for the list. Returns True if anything was looked up."""
     client = kroger_client()
     items = [r["item"] for r in db.get_shopping_list()]
     if not client or not items:
         return False
-    link_kroger_stores(client, force)
+    link_kroger_stores(client, force, place or st)
     stores = [s for s in db.list_stores(enabled_only=True) if s["kroger_location_id"]]
     if not stores:
         return False
     tried = db.get_setting("auto_tried", {}) or {}
-    bar = st.empty()
-    try:
-        rows = autoprice.pull(client, stores, items, db.get_prices(), tried, force,
-                              lambda done: bar.progress(done, "Pulling QFC / Fred Meyer prices…"))
-    except (KrogerError, requests.RequestException) as e:
-        bar.empty()
-        st.warning(f"Couldn't update QFC / Fred Meyer prices: {e}")
-        return False
-    bar.empty()
-    if not rows:
-        return False
-    for r in rows:
+    bar, rows = (place or st).empty(), []
+
+    def found(done, r):  # saved one by one: tapping something else meanwhile stops this
+        rows.append(r)
         if "price" in r:
             db.upsert_price(r["store_id"], r["item"], r["price"], regular_price=r["regular_price"],
                             product=r["product"], product_id=r["product_id"], source=r["source"])
-    now = datetime.now().isoformat(timespec="seconds")
-    wanted = {f"{s['id']}|{it}" for s in stores for it in items}
-    tried = {k: v for k, v in tried.items() if k in wanted}
-    tried.update({f"{r['store_id']}|{r['item']}": now for r in rows if r["status"] == "none"})
-    db.set_setting("auto_tried", tried)
-    st.session_state.auto_report = rows
-    st.session_state.price_version = st.session_state.get("price_version", 0) + 1
-    st.session_state.pop("plan_result", None)
-    return True
+        bar.progress(done, "Getting QFC / Fred Meyer prices…")
+    try:
+        bar.progress(0.0, "Getting QFC / Fred Meyer prices…")
+        autoprice.pull(client, stores, items, db.get_prices(), tried, force, found)
+    except (KrogerError, requests.RequestException) as e:
+        bar.empty()
+        (place or st).warning(f"Couldn't update QFC / Fred Meyer prices: {e}")
+        return False
+    finally:
+        if rows:
+            now = datetime.now().isoformat(timespec="seconds")
+            wanted = {f"{s['id']}|{it}" for s in stores for it in items}
+            tried = {k: v for k, v in tried.items() if k in wanted}
+            tried.update({f"{r['store_id']}|{r['item']}": now for r in rows if r["status"] == "none"})
+            db.set_setting("auto_tried", tried)
+            before = {} if force else {(r["store_id"], r["item"]): r for r in st.session_state.get("auto_report", [])}
+            before.update({(r["store_id"], r["item"]): r for r in rows})
+            st.session_state.auto_report = [r for r in before.values() if f"{r['store_id']}|{r['item']}" in wanted]
+            st.session_state.price_version = st.session_state.get("price_version", 0) + 1
+            if any("price" in r for r in rows):
+                st.session_state.pop("plan_result", None)
+    bar.empty()
+    return bool(rows)
+
+
+def auto_pull(place):
+    """Keep QFC / Fred Meyer prices filled in without a tap. Tried once for each list, set of stores and day."""
+    now = (coupons.today(), [r["item"] for r in db.get_shopping_list()],
+           [s["id"] for s in db.list_stores(enabled_only=True)])
+    if st.session_state.get("auto_pulled") == now:
+        return
+    pulled = pull_prices(force=False, place=place)
+    st.session_state.auto_pulled = now
+    if pulled:
+        st.rerun()
 
 
 def auto_price_button(where: str):
@@ -595,7 +612,7 @@ def render_auto_report():
     st.success(f"Filled {len(filled)} of {len(rows)} prices.")
     errors = sum(r["status"] == "error" for r in rows)
     if errors:
-        st.warning(f"{errors} lookups failed. Tap **Pull all prices** again to retry.")
+        st.warning(f"{errors} lookup{'s' * (errors != 1)} failed. Tap **Pull all prices** again to retry.")
     notes = {"same size": "", "refreshed": "your pick", "converted": "⚠️ other size, converted",
              "no size": "⚠️ no size in item name", "none": "❌ no match", "error": "❌ lookup failed"}
     order = ["none", "error", "converted", "no size", "same size", "refreshed"]
@@ -992,7 +1009,9 @@ else:
             st.session_state.pop("wizard_step", None)
             st.rerun()
     st.title("🛒 Grocery Run Optimizer")
+    progress = st.empty()
     tabs = st.tabs(["🧭 Plan", "📝 Shopping list", "🏪 Stores", "💲 Prices", "🏷️ Coupons", "🚗 Car & gas"])
     for tab, fn in zip(tabs, [render_plan, render_list, render_stores, render_prices, render_coupons, render_car]):
         with tab:
             fn()
+    auto_pull(progress)  # last, so the page can be used meanwhile
