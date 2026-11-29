@@ -447,14 +447,15 @@ def render_prices():
 
     client = kroger_client()
     kroger_stores = [s for s in stores if s["kroger_location_id"]]
-    if client and kroger_stores:
+    if client and any(autoprice.family(s["chain"]) or s["kroger_location_id"] for s in stores):
         st.subheader("Pull every price automatically")
         st.caption("Finds each list item at your QFC and Fred Meyer stores and fills in the price. Prices you typed "
                    "and products you picked yourself are kept. They're also refreshed once a day when you plan.")
         auto_price_button("prices")
         render_auto_report()
-        with st.expander("Choose a product yourself"):
-            render_kroger_lookup(client, kroger_stores, items)
+        if kroger_stores:
+            with st.expander("Choose a product yourself"):
+                render_kroger_lookup(client, kroger_stores, items)
         st.divider()
 
     st.subheader("Price grid")
@@ -495,12 +496,34 @@ def render_prices():
         st.dataframe(pd.DataFrame(rows), hide_index=True)
 
 
+def link_kroger_stores(client, force: bool):
+    """QFC / Fred Meyer stores added by address need Kroger's store number before prices can be pulled."""
+    stores = [s for s in db.list_stores() if not s["kroger_location_id"] and autoprice.family(s["chain"])]
+    if not stores or (not force and db.get_setting("kroger_link_tried") == coupons.today()):
+        return
+    try:
+        found = autoprice.link(db.list_stores(), client.find_locations(setting("zip"), 25, 200))
+    except (KrogerError, requests.RequestException) as e:
+        st.warning(f"Couldn't match your QFC / Fred Meyer stores to Kroger's list: {e}")
+        return
+    for sid, location in found.items():
+        db.update_store(sid, kroger_location_id=location)
+    db.set_setting("kroger_link_tried", coupons.today())
+    missing = [s["name"] for s in stores if s["id"] not in found and s["enabled"]]
+    if missing:
+        st.warning("Not in Kroger's store list, so their prices can't be pulled: " + ", ".join(missing)
+                   + ". Add them from Stores → QFC / Fred Meyer instead.")
+
+
 def pull_prices(force: bool) -> bool:
     """Fill in Kroger prices for the list. Returns True if anything was looked up."""
     client = kroger_client()
-    stores = [s for s in db.list_stores(enabled_only=True) if s["kroger_location_id"]]
     items = [r["item"] for r in db.get_shopping_list()]
-    if not client or not stores or not items:
+    if not client or not items:
+        return False
+    link_kroger_stores(client, force)
+    stores = [s for s in db.list_stores(enabled_only=True) if s["kroger_location_id"]]
+    if not stores:
         return False
     tried = db.get_setting("auto_tried", {}) or {}
     bar = st.empty()
@@ -531,7 +554,8 @@ def pull_prices(force: bool) -> bool:
 
 def auto_price_button(where: str):
     client = kroger_client()
-    if not client or not any(s["kroger_location_id"] for s in db.list_stores(enabled_only=True)):
+    if not client or not any(s["kroger_location_id"] or autoprice.family(s["chain"])
+                             for s in db.list_stores(enabled_only=True)):
         return
     if st.button("Pull all prices", type="primary", key=f"auto_prices_{where}") and pull_prices(force=True):
         st.rerun()

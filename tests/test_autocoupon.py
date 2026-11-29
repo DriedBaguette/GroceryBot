@@ -33,9 +33,21 @@ def pick(title, offer, products, terms="", items=("eggs 12ct", "milk 1 gal"), sk
     ("Lucerne Large Eggs", "$1.00 OFF", {"eggs 12ct": None}, "Must buy 2", []),             # extra terms
     ("Lucerne Large Eggs", "$5 off $25", {"eggs 12ct": None}, "", []),
     ("Lucerne Large Eggs", "$1.00 OFF", {"milk 1 gal": None}, "", []),                      # not priced here
+    ("Protein Milk 19.7-oz. Limit 1.", "$1.00 OFF", {"milk 1 gal": None}, "", []),
+    ("Lucerne Eggs 12-ct. Limit 2.", "$1.00 OFF", {"eggs 12ct": None}, "", [("eggs 12ct", "check brand")]),
+    ("Lucerne Eggs", "$1.00 OFF when you buy any ONE (1)", {"eggs 12ct": None}, "", [("eggs 12ct", "check brand")]),
+    ("Lucerne Eggs PICKUP OR DELIVERY ONLY", "20% off", {"eggs 12ct": None}, "", []),
+    ("Lucerne Eggs", "20% off", {"eggs 12ct": None}, "for Boost Members", []),
 ])
 def test_choose(title, offer, products, terms, expected):
     assert pick(title, offer, products, terms) == expected
+
+
+@pytest.mark.parametrize("item,text", [
+    ("butter 16oz", "It's Not Butter!"), ("bread 20oz", "King Bread Flour"), ("cheese 16oz", "Mac & Cheese"),
+    ("cheese 16oz", "Cheese Bakes"), ("chips", "Shrimp Chips")])
+def test_look_alike_products_are_not_chosen(item, text):
+    assert pick(text, "$1.00 OFF", {item: None}, items=[item]) == []
 
 
 def test_turned_off_and_expired_coupons_are_not_chosen():

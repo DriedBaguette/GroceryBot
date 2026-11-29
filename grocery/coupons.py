@@ -35,9 +35,10 @@ _MIN_SPEND = re.compile(r"off\s+(?:\w+\s+){0,4}?\$\s*" + _NUM + r"|spend(?:ing)?
 _WHOLE_ORDER = re.compile(r"(?:entire|total|whole|your|next)\s+(?:\w+\s+){0,2}?(?:order|purchase|basket|transaction)"
                           r"|storewide|off\s+\$\s*\d", re.I)
 # "Buy one" is just buying the item, unless it's "buy one, get one".
-_CONDITIONAL = re.compile(r"\bbuy\b(?!\s*(?:one|1\b))|\bbogo\b|\bget (?:one|two|\d|a )|(?<![\w-] )(?<!-)\bfree (?:with|when|item)"
+_CONDITIONAL = re.compile(r"\bbuy\b(?!\s*(?:any\s+)?(?:one\b|1\b))|\bbogo\b|\bget (?:one|two|\d|a )|(?<![\w-] )(?<!-)\bfree (?:with|when|item)"
                           r"|\bany (?:[2-9]|two|three)|\bpurchase of (?:[2-9]|two|three)"
-                          r"|\bon (?:two|three|[2-9])\b|\bwhen you purchase (?:[2-9]|two|three)", re.I)
+                          r"|\bon (?:two|three|[2-9])\b|\bwhen you purchase (?:[2-9]|two|three)"
+                          r"|\b(?:pickup|delivery)(?: (?:or|and|&) (?:pickup|delivery))? only\b|\bboost members?\b", re.I)
 _WORD = re.compile(r"[a-z]+")
 _UNITS = {"oz", "lb", "lbs", "ct", "gal", "gallon", "pk", "pack", "qt", "pt", "ml", "l", "g", "kg", "ea", "each",
           "dozen", "doz", "fl", "count", "bag", "box", "can"}
