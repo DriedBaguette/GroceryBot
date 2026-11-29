@@ -39,6 +39,10 @@ _CONDITIONAL = re.compile(r"\bbuy\b(?!\s*(?:any\s+)?(?:one\b|1\b))|\bbogo\b|\bge
                           r"|\bany (?:[2-9]|two|three)|\bpurchase of (?:[2-9]|two|three)"
                           r"|\bon (?:two|three|[2-9])\b|\bwhen you purchase (?:[2-9]|two|three)"
                           r"|\b(?:pickup|delivery)(?: (?:or|and|&) (?:pickup|delivery))? only\b|\bboost members?\b", re.I)
+# A special price: "$2.99 each", "99¢", "2 for $5.00". The whole text, so "$1.00 each Coca-Cola" isn't one.
+_SPECIAL = re.compile(r"(?:(\d{1,2})\s*(?:for|/)\s*)?(?:\$\s*" + _NUM + r"|(\d{1,2})\s*¢)\s*(?:each|ea\.?|per lb\.?|/\s*lb\.?)?", re.I)
+_TIMES = re.compile(r"up to (\d+) times|limit\s+(?:of\s+)?(\d+)", re.I)
+_FROM = re.compile(r"\bfrom ([a-z]{3,9}) (\d{1,2})\b", re.I)
 _WORD = re.compile(r"[a-z]+")
 _UNITS = {"oz", "lb", "lbs", "ct", "gal", "gallon", "pk", "pack", "qt", "pt", "ml", "l", "g", "kg", "ea", "each",
           "dozen", "doz", "fl", "count", "bag", "box", "can"}
@@ -145,6 +149,52 @@ def parse(name: str, data: bytes) -> tuple[list[dict], int]:
     Each coupon: description, amount, percent, min_spend, expires, conditional, whole_order.
     """
     out, skipped = [], 0
+    for c in _read(name, data):
+        if c.pop("special"):
+            skipped += 1
+        elif c["amount"]:
+            out.append(c)
+        else:
+            skipped += 1
+    return out, skipped
+
+
+def specials(name: str, data: bytes) -> list[dict]:
+    """Coupons that set a price instead of taking money off, and have no other terms.
+
+    Each: description, text (with the fine print), price, count (2 in "2 for $5"), per_lb, limit (items, or None),
+    expires.
+    """
+    return [{k: c[k] for k in ("description", "expires")} | c["special"] for c in _read(name, data)
+            if c["special"] and not c["conditional"] and not c["min_spend"]]
+
+
+def _read_special(deal_text: str, about: str, terms: str, expires: str | None) -> dict | None:
+    m = next((m for part in deal_text.split(" · ") if (m := _SPECIAL.fullmatch(part.strip()))), None)
+    if not m:
+        return None
+    price = _num(m.group(2)) if m.group(2) else _num(m.group(3)) / 100
+    if price <= 0:
+        return None
+    starts = _FROM.search(terms)
+    if starts and expires:  # clipped ahead of time: "redeem from November 27-December 1 only"
+        for fmt in ("%B %d %Y", "%b %d %Y"):
+            try:
+                begin = datetime.strptime(f"{starts[1]} {starts[2]} {expires[:4]}", fmt).date().isoformat()
+            except ValueError:
+                continue
+            if today() < begin <= expires:
+                return None
+    limit = _first_group(_TIMES.search(f"{about} · {terms}"))
+    if not limit and re.search(r"\bredeem\b", terms, re.I) and len(terms) >= 195:
+        limit = 1  # the fine print was cut off before saying how many
+    return {"price": round(price, 2), "count": max(1, int(m.group(1) or 1)), "limit": int(limit) if limit else None,
+            "per_lb": bool(re.search(r"\bper lb|/\s*lb\b", f"{deal_text} {about}", re.I)), "text": f"{about} · {terms}"}
+
+
+def _read(name: str, data: bytes) -> list[dict]:
+    """Every row as a coupon. amount is 0 if it isn't a simple $ or % off; special is set if it's a special price."""
+    out = []
     for row in _rows(name, data):
         r = {_key(k): v for k, v in row.items() if isinstance(v, (str, int, float)) and not isinstance(v, bool)}
 
@@ -161,9 +211,11 @@ def parse(name: str, data: bytes) -> tuple[list[dict], int]:
             bare = next((v for v in pick(_AMOUNT_KEYS) if re.fullmatch(r"\$?\s*" + _NUM, v)), None)
             deal = (_num(bare.strip("$ ")), False) if bare else None
         deal = deal or read_deal(about)
+        expires = next((d for d in map(parse_date, pick(_DATE_KEYS)) if d), None)
+        special = None
         if not deal or deal[0] <= 0:
-            skipped += 1
-            continue
+            special = _read_special(deal_text, about, str(r.get("terms", "")), expires)
+            deal = (0.0, False)
 
         min_spend = next((_num(v.strip("$ ")) for v in pick(_MIN_KEYS) if re.fullmatch(r"\$?\s*" + _NUM, v)), None)
         if min_spend is None:
@@ -173,11 +225,12 @@ def parse(name: str, data: bytes) -> tuple[list[dict], int]:
             "amount": round(deal[0], 2),
             "percent": deal[1],
             "min_spend": min_spend,
-            "expires": next((d for d in map(parse_date, pick(_DATE_KEYS)) if d), None),
+            "expires": expires,
+            "special": special,
             "conditional": bool(_CONDITIONAL.search(everything)),
             "whole_order": bool(_WHOLE_ORDER.search(everything)),
         })
-    return out, skipped
+    return out
 
 
 def _singular(w: str) -> str:

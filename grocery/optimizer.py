@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from itertools import combinations, product
+from math import ceil, floor
 
 MAX_STORES = 14
 INF = float("inf")
@@ -41,6 +42,35 @@ class Coupon:
         if spend < self.min_spend:
             return 0.0
         return min(spend * self.amount / 100 if self.percent else self.amount, spend)
+
+    def cost(self, qty: float, unit: float | None, markup: float = 1.0) -> tuple[float, int]:
+        """Cost of qty items at the regular unit price (None if there isn't one), and packages at a special price."""
+        if unit is None:
+            return INF, 0
+        return unit * qty - self.value(unit * qty), 0
+
+
+@dataclass
+class Special(Coupon):
+    """A special price per package, e.g. $7.99 for 3 lb. Whatever it doesn't cover is bought at the regular price."""
+    price: float = 0.0
+    pack: float = 1.0          # how much of the item one package is
+    limit: int | None = None   # packages
+    loose: bool = False        # the rest can be bought in any amount (by weight)
+
+    def value(self, spend: float) -> float:
+        return 0.0
+
+    def cost(self, qty: float, unit: float | None, markup: float = 1.0) -> tuple[float, int]:
+        most = ceil(qty / self.pack - 1e-9)
+        best = (INF, 0)
+        for k in range(min(most, most if self.limit is None else self.limit) + 1):
+            got = k * self.pack
+            rest = 0.0 if got >= qty - 1e-9 else qty - (got if self.loose else floor(got + 1e-9))
+            if rest and unit is None:
+                continue
+            best = min(best, (k * self.price * markup + rest * (unit or 0.0), k))
+        return best
 
 
 @dataclass
@@ -70,6 +100,7 @@ class Line:
     cost: float
     discount: float = 0.0
     coupon_info: dict | None = None
+    packs: int = 0  # packages bought at a special price
 
 
 @dataclass
@@ -170,6 +201,8 @@ def optimize(
     max_stores = max(1, min(max_stores, n))
 
     priced = {it for s in stores for it in s.prices}
+    for s in stores:  # a special price is enough on its own if it covers everything needed
+        priced |= {it for it, cs in s.item_coupons.items() if it in items and any(c.cost(items[it], None)[0] < INF for c in cs)}
     unpriced = sorted(it for it in items if it not in priced)
     need = {it: q for it, q in items.items() if it in priced and q > 0}
     if not need or n == 0:
@@ -199,19 +232,29 @@ def _evaluate(modes, need, stores, tours, miles, minutes, trip) -> Plan | None:
         for i, mode in modes.items():
             s = stores[i]
             p = s.prices.get(item)
-            if p is None:
+            offers = s.item_coupons.get(item, ())
+            if p is None and not offers:
                 continue
-            unit = p * (1 + s.delivery.markup_pct / 100) if mode == "delivery" else p
-            used = max(s.item_coupons.get(item, ()), key=lambda c: c.value(unit * qty), default=None)
-            coupon = used.value(unit * qty) if used else 0.0
+            markup = 1 + s.delivery.markup_pct / 100 if mode == "delivery" else 1.0
+            unit = None if p is None else p * markup
+            after, packs, used = INF if unit is None else unit * qty, 0, None
+            for c in offers:
+                price, k = c.cost(qty, unit, markup)
+                if price < after - 1e-9:
+                    after, packs, used = price, k, c
+            if after == INF:
+                continue
+            if unit is None:
+                unit = after / qty  # only known at the special price
+            coupon = unit * qty - after
             pct = 0.0 if mode == "delivery" else s.discounts.get(item, 0.0)
             discount = (unit * qty - coupon) * pct / 100
             cost = unit * qty - coupon - discount
             if best is None or cost < best[0] - 1e-9:
-                best = (cost, i, unit, coupon, discount, used.info if coupon else None)
+                best = (cost, i, unit, coupon, discount, used.info if used else None, packs)
         if best is None:
             return None  # this combination can't supply every item
-        lines[best[1]].append(Line(item, qty, best[2], best[3], best[0], best[4], best[5]))
+        lines[best[1]].append(Line(item, qty, best[2], best[3], best[0], best[4], best[5], best[6]))
 
     visits: list[Visit] = []
     shelf = coupons = discounts = delivery_total = 0.0
