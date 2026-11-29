@@ -202,7 +202,8 @@ def match_item(text: str, items: list[str]) -> str | None:
 
 
 # ---------------------------------------------------------------- lists sent by the coupon clippers
-BOT_FILES = {"safeway": "coupons/safeway.json"}  # chain -> file in the private data repo
+# chain -> file in the private data repo
+BOT_FILES = {"safeway": "coupons/safeway.json", "qfc": "coupons/qfc.json"}
 STALE_DAYS = 3
 
 

@@ -30,11 +30,13 @@ def app(monkeypatch, tmp_path):
     for n in (1, 2):
         db.add_store(name=f"Safeway {n}", chain="Safeway", lat=47.7 + n / 100, lon=-122.2)
     db.add_store(name="QFC", chain="QFC", lat=47.8, lon=-122.2)
+    db.add_store(name="Fred Meyer", chain="Fred Meyer", lat=47.81, lon=-122.2)
     db.save_shopping_list([{"item": "eggs 12ct", "qty": 1}])
     ids = {s["name"]: s["id"] for s in db.list_stores()}
 
     def start(data, store="Safeway 1"):
         def fetch(path):
+            start.paths.append(path)
             if isinstance(data, Exception):
                 raise data
             return data
@@ -50,7 +52,7 @@ def app(monkeypatch, tmp_path):
         at.selectbox(key="coupon_store").set_value(ids[store]).run()
         assert not at.exception
         return at
-    start.ids = ids
+    start.ids, start.paths = ids, []
     return start
 
 
@@ -97,8 +99,33 @@ def test_missing_or_broken_list_is_explained(app, data, expected):
     assert expected in texts(app(data))
 
 
-def test_other_chains_do_not_show_the_safeway_list(app):
-    assert "Clipped by your bot" not in texts(app(bot_list(), store="QFC"))
+def test_chains_without_a_bot_show_no_list(app):
+    assert "Clipped by your bot" not in texts(app(bot_list(), store="Fred Meyer"))
+    assert not app.paths
+
+
+@pytest.mark.parametrize("store,path", [("Safeway 2", "coupons/safeway.json"), ("QFC", "coupons/qfc.json")])
+def test_each_chain_reads_only_its_own_list(app, store, path):
+    assert "Clipped by your bot" in texts(app(bot_list(), store=store))
+    assert set(app.paths) == {path}
+
+
+@pytest.mark.parametrize("text,amount,percent,conditional", [
+    ("Save $1.00 on Lucky Farms Eggs", 1.0, False, False), ("Save 20% on Lucky Farms Eggs", 20.0, True, False),
+    ("Save $2.00 on TWO (2) Lucky Farms Eggs", 2.0, False, True),
+    ("Save $5 when you buy 3 Lucky Farms Eggs", 5.0, False, True), ("Save 50¢ on Lucky Farms Eggs", 0.5, False, False)])
+def test_qfc_coupon_wording(text, amount, percent, conditional):
+    data = json.dumps({"coupons": [{"title": "Lucky Farms", "offer": "", "description": text, "terms": "",
+                                    "expires": "2027-01-31T23:59:59Z"}]}).encode()
+    (c,), skipped = coupons.parse("qfc.json", data)
+    assert (c["amount"], c["percent"], c["conditional"], skipped) == (amount, percent, conditional, 0)
+    assert coupons.match_item(c["description"], ["eggs 12ct"]) == "eggs 12ct"
+
+
+@pytest.mark.parametrize("text", ["$2.99 each with coupon", "Earn 4X Fuel Points on Gift Cards"])
+def test_qfc_deals_that_are_not_a_discount_are_skipped(text):
+    data = json.dumps({"coupons": [{"title": "", "offer": "", "description": text, "terms": "", "expires": ""}]}).encode()
+    assert coupons.parse("qfc.json", data) == ([], 1)
 
 
 def test_bot_coupons_survive_a_manual_save(app):

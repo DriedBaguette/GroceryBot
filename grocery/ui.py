@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ENV_PATH = ROOT / ".env"
 
 DEFAULTS = {
+    "auto_coupons": True,
     "setup_complete": False,
     "setup_step": 0,
     "home": None,              # {"address", "lat", "lon", "display_name"}

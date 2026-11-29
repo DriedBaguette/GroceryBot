@@ -9,7 +9,7 @@ import pydeck as pdk
 import requests
 import streamlit as st
 
-from grocery import autoprice, cloud, coupons, db, geo
+from grocery import autocoupon, autoprice, cloud, coupons, db, geo
 from grocery.kroger import KrogerClient, KrogerError
 from grocery.optimizer import MAX_STORES, Coupon, Delivery, Store, TripCosts, optimize
 from grocery.ui import (car_picker, cost_per_mile, gas_fetch_button, gas_price_box, kroger_client, load_env,
@@ -27,7 +27,8 @@ start_storage()
 # =====================================================================
 # Plan
 # =====================================================================
-def build_inputs():
+def build_inputs(bot=None):
+    """bot: what read_bot_coupons returned, when making a plan."""
     items = {r["item"]: r["qty"] for r in db.get_shopping_list()}
     store_rows = [s for s in db.list_stores(enabled_only=True) if s["lat"] is not None]
     prices, kinds = defaultdict(dict), defaultdict(dict)
@@ -39,11 +40,17 @@ def build_inputs():
     for c in db.list_coupons():
         if c["expires"] and str(c["expires"]) < today:
             continue
+        if bot and c["source"] == "bot" and c["store_id"] in bot["current"] \
+                and coupons.same_deal(c) not in bot["current"][c["store_id"]]:
+            continue  # used, or dropped off the account
         coupon = Coupon(c["amount"], c["min_spend"] or 0, bool(c["percent"]))
         if c["item"]:
             item_coupons[c["store_id"]][c["item"]].append(coupon)
         else:
             order_coupons[c["store_id"]].append(coupon)
+    for sid, chosen in (bot["use"].items() if bot else ()):
+        for c in chosen:
+            item_coupons[sid][c["item"]].append(Coupon(c["amount"], 0, c["percent"], info=c))
     # Only consider stores that sell something on the list.
     store_rows = [s for s in store_rows if any(it in prices[s["id"]] for it in items)]
     stores = []
@@ -83,20 +90,25 @@ def render_plan():
         return
 
     st.caption(f"Driving cost: **${cpm:.3f}/mile** ({cpm_note}) · {len(stores)} stores · {len(items)} items")
-    if not st.button("Find the cheapest plan", type="primary"):
+    again = st.session_state.pop("plan_again", False)
+    if not st.button("Find the cheapest plan", type="primary") and not again:
         if "plan_result" not in st.session_state:
             return
     else:
         # Once a day, bring QFC / Fred Meyer prices up to date first.
-        if pull_prices(force=False):
-            items, store_rows, stores = build_inputs()
+        pull_prices(force=False)
+        bot = read_bot_coupons(list(items), [s["id"] for s in store_rows], fresh=not again)
+        items, store_rows, stores = build_inputs(bot)
         points = tuple([(home["lat"], home["lon"])] + [(s["lat"], s["lon"]) for s in store_rows])
         with st.spinner("Getting driving distances and checking every combination…"):
             miles, minutes, real = road_matrix(points)
             trip = TripCosts(cpm, float(setting("time_value_per_hour")), float(setting("minutes_per_stop")))
             plans, unpriced = optimize(items, stores, miles, minutes, trip, int(setting("max_stores")))
         st.session_state.plan_result = (plans, unpriced, real, {s["id"]: s for s in store_rows})
+        st.session_state.plan_coupon_notes = bot["notes"]
 
+    for note in st.session_state.get("plan_coupon_notes", []):
+        st.warning(note)
     plans, unpriced, real, by_id = st.session_state.plan_result
     if not real:
         st.warning("Couldn't reach the routing service, so distances are straight-line estimates.")
@@ -135,6 +147,7 @@ def render_plan():
             render_visit(f"{k}. {v.name}", by_id[v.store_id].get("address"), v)
         for v in delivered:
             render_visit(f"🚚 Delivery: {v.name}", None, v)
+        render_used_coupons(best)
     with right:
         render_map(home, best, by_id)
 
@@ -166,6 +179,65 @@ def render_visit(title, address, v):
             st.write(f"Order coupon: -${v.order_coupon:.2f}")
         if v.delivery_cost:
             st.write(f"Delivery fees + tip: ${v.delivery_cost:.2f}")
+
+
+def read_bot_coupons(items, store_ids, fresh):
+    """The bot's coupon lists: which to use per store, which deals are current per store, and any problems."""
+    out = {"use": {}, "current": {}, "notes": []}
+    if not cloud.enabled() or not setting("auto_coupons"):
+        return out
+    if fresh:
+        bot_file.clear()
+    products = defaultdict(dict)
+    for p in db.get_prices():
+        products[p["store_id"]][p["item"]] = p["product"]
+    skip, lists = set(db.get_setting("skip_coupons", []) or []), {}
+    for s in db.list_stores(enabled_only=True):
+        path = coupons.BOT_FILES.get((s["chain"] or "").strip().lower())
+        if not path:
+            continue
+        if path not in lists:
+            lists[path] = None
+            try:
+                data = bot_file(path)
+                found = coupons.parse(path, data)[0] if data else None
+                age = coupons.exported_age_days(data) if data else None
+                if found is not None and age is not None and age <= coupons.STALE_DAYS:
+                    lists[path] = found
+                elif found is not None:
+                    out["notes"].append(f"Your {s['chain']} bot's coupon list is out of date, so it wasn't used.")
+            except (requests.RequestException, ValueError):
+                out["notes"].append(f"Couldn't read your {s['chain']} bot's coupons, so this plan leaves them out.")
+        if lists[path] is not None:
+            out["current"][s["id"]] = {coupons.same_deal(c) for c in lists[path]}
+            if s["id"] in store_ids:
+                out["use"][s["id"]] = autocoupon.choose(lists[path], items, products[s["id"]], skip)
+    return out
+
+
+def render_used_coupons(plan):
+    """The bot's coupons this plan counted, each of which can be turned off."""
+    used = [(v.name, ln) for v in plan.visits for ln in v.lines if getattr(ln, "coupon_info", None)]
+    if not used:
+        return
+    st.markdown(f"**Coupons used from your bot ({len(used)})**")
+    if any(ln.coupon_info["check"] for _, ln in used):
+        st.caption("⚠️ You typed this price in, so check the coupon is for the brand you'd buy.")
+    table = pd.DataFrame([{"use": True, "item": ln.item, "deal": f"-${ln.coupon:.2f}",
+                           "coupon": ("⚠️ " if ln.coupon_info["check"] else "") + ln.coupon_info["description"],
+                           "store": name} for name, ln in used])
+    edited = st.data_editor(
+        table, hide_index=True, disabled=["item", "deal", "coupon", "store"],
+        key="used_coupons_" + "_".join(ln.coupon_info["key"] for _, ln in used),
+        column_config={"use": st.column_config.CheckboxColumn("Use", width=55),
+                       "item": st.column_config.TextColumn("Item"), "deal": st.column_config.TextColumn("Saves"),
+                       "coupon": st.column_config.TextColumn("Coupon", width=220),
+                       "store": st.column_config.TextColumn("Store")})
+    off = [ln.coupon_info["key"] for (_, ln), r in zip(used, edited.to_dict("records")) if not r["use"]]
+    if off and st.button(f"Plan again without {'it' if len(off) == 1 else 'them'}"):
+        db.set_setting("skip_coupons", sorted({*(db.get_setting("skip_coupons", []) or []), *off}))
+        st.session_state.plan_again = True
+        st.rerun()
 
 
 def render_map(home, plan, by_id):
@@ -675,6 +747,16 @@ def render_bot_coupons(by_id, sid, mine):
         st.subheader("Clipped by your bot")
         if st.button("Check again", key=f"bot_refresh_{sid}"):
             bot_file.clear()
+    auto = st.toggle("Use matching coupons automatically", value=bool(setting("auto_coupons")), key="auto_coupons_on",
+                     help="Each plan reads the bot's latest list and uses plain coupons that match your list.")
+    if auto != bool(setting("auto_coupons")):
+        db.set_setting("auto_coupons", auto)
+        st.session_state.pop("plan_result", None)
+    skipped_keys = db.get_setting("skip_coupons", []) or []
+    if auto and skipped_keys and st.button(f"Use the {len(skipped_keys)} you turned off again"):
+        db.set_setting("skip_coupons", [])
+        st.session_state.pop("plan_result", None)
+        st.rerun()
     try:
         data = bot_file(path)
         if not data:
@@ -709,6 +791,9 @@ def render_bot_coupons(by_id, sid, mine):
     new = [c for c in found if coupons.same_deal(c) not in have]
     if len(new) < len(found):
         st.caption(f"{len(found) - len(new)} already added.")
+    if auto:
+        st.caption("Plain item coupons below are already used when you plan. Tick only ones with extra terms "
+                   "(⚠️), whole-order deals, or ones it missed.")
     review_coupons(by_id, sid, new, skipped, f"bot_{st.session_state.get('coupon_version', 0)}", source="bot")
 
 
