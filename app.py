@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime
 
 import pandas as pd
 import pydeck as pdk
 import requests
 import streamlit as st
 
-from grocery import cloud, coupons, db, geo
+from grocery import autoprice, cloud, coupons, db, geo
 from grocery.kroger import KrogerClient, KrogerError
 from grocery.optimizer import MAX_STORES, Coupon, Delivery, Store, TripCosts, optimize
 from grocery.ui import (car_picker, cost_per_mile, gas_fetch_button, gas_price_box, kroger_client, load_env,
@@ -74,6 +75,8 @@ def render_plan():
         problems.append(cpm_note)
     if problems:
         st.info("To get a plan:\n\n" + "\n".join(f"- {p}" for p in problems))
+        if not stores and items:
+            auto_price_button("plan")
         return
     if len(stores) > MAX_STORES:
         st.error(f"{len(stores)} stores have prices for your list. Turn some off on the Stores tab (max {MAX_STORES}).")
@@ -84,6 +87,9 @@ def render_plan():
         if "plan_result" not in st.session_state:
             return
     else:
+        # Once a day, bring QFC / Fred Meyer prices up to date first.
+        if pull_prices(force=False):
+            items, store_rows, stores = build_inputs()
         points = tuple([(home["lat"], home["lon"])] + [(s["lat"], s["lon"]) for s in store_rows])
         with st.spinner("Getting driving distances and checking every combination…"):
             miles, minutes, real = road_matrix(points)
@@ -370,7 +376,13 @@ def render_prices():
     client = kroger_client()
     kroger_stores = [s for s in stores if s["kroger_location_id"]]
     if client and kroger_stores:
-        render_kroger_lookup(client, kroger_stores, items)
+        st.subheader("Pull every price automatically")
+        st.caption("Finds each list item at your QFC and Fred Meyer stores and fills in the price. Prices you typed "
+                   "and products you picked yourself are kept. They're also refreshed once a day when you plan.")
+        auto_price_button("prices")
+        render_auto_report()
+        with st.expander("Choose a product yourself"):
+            render_kroger_lookup(client, kroger_stores, items)
         st.divider()
 
     st.subheader("Price grid")
@@ -383,7 +395,7 @@ def render_prices():
     for label, sid in cols.items():
         grid[label] = [existing.get((sid, it)) for it in items]
     edited = st.data_editor(
-        grid, hide_index=True, key="price_grid", disabled=["item"],
+        grid, hide_index=True, key=f"price_grid_{st.session_state.get('price_version', 0)}", disabled=["item"],
         column_config={label: st.column_config.NumberColumn(label, format="$%.2f", min_value=0) for label in cols},
     )
     if st.button("Save prices", type="primary"):
@@ -397,6 +409,7 @@ def render_prices():
                     db.delete_price(sid, row["item"])
                 else:
                     db.upsert_price(sid, row["item"], new)
+        st.session_state.price_version = st.session_state.get("price_version", 0) + 1
         st.session_state.pop("plan_result", None)
         st.rerun()
 
@@ -408,6 +421,70 @@ def render_prices():
                  "Regular": p["regular_price"], "Product": p["product"], "Source": p["source"],
                  "Updated": p["updated_at"]} for p in db.get_prices()]
         st.dataframe(pd.DataFrame(rows), hide_index=True)
+
+
+def pull_prices(force: bool) -> bool:
+    """Fill in Kroger prices for the list. Returns True if anything was looked up."""
+    client = kroger_client()
+    stores = [s for s in db.list_stores(enabled_only=True) if s["kroger_location_id"]]
+    items = [r["item"] for r in db.get_shopping_list()]
+    if not client or not stores or not items:
+        return False
+    tried = db.get_setting("auto_tried", {}) or {}
+    bar = st.empty()
+    try:
+        rows = autoprice.pull(client, stores, items, db.get_prices(), tried, force,
+                              lambda done: bar.progress(done, "Pulling QFC / Fred Meyer prices…"))
+    except (KrogerError, requests.RequestException) as e:
+        bar.empty()
+        st.warning(f"Couldn't update QFC / Fred Meyer prices: {e}")
+        return False
+    bar.empty()
+    if not rows:
+        return False
+    for r in rows:
+        if "price" in r:
+            db.upsert_price(r["store_id"], r["item"], r["price"], regular_price=r["regular_price"],
+                            product=r["product"], product_id=r["product_id"], source=r["source"])
+    now = datetime.now().isoformat(timespec="seconds")
+    wanted = {f"{s['id']}|{it}" for s in stores for it in items}
+    tried = {k: v for k, v in tried.items() if k in wanted}
+    tried.update({f"{r['store_id']}|{r['item']}": now for r in rows if r["status"] == "none"})
+    db.set_setting("auto_tried", tried)
+    st.session_state.auto_report = rows
+    st.session_state.price_version = st.session_state.get("price_version", 0) + 1
+    st.session_state.pop("plan_result", None)
+    return True
+
+
+def auto_price_button(where: str):
+    client = kroger_client()
+    if not client or not any(s["kroger_location_id"] for s in db.list_stores(enabled_only=True)):
+        return
+    if st.button("Pull all prices", type="primary", key=f"auto_prices_{where}") and pull_prices(force=True):
+        st.rerun()
+
+
+def render_auto_report():
+    rows = st.session_state.get("auto_report")
+    if not rows:
+        return
+    names = {s["id"]: s["name"] for s in db.list_stores()}
+    filled = [r for r in rows if "price" in r]
+    st.success(f"Filled {len(filled)} of {len(rows)} prices.")
+    errors = sum(r["status"] == "error" for r in rows)
+    if errors:
+        st.warning(f"{errors} lookups failed. Tap **Pull all prices** again to retry.")
+    notes = {"same size": "", "refreshed": "your pick", "converted": "⚠️ other size, converted",
+             "no size": "⚠️ no size in item name", "none": "❌ no match", "error": "❌ lookup failed"}
+    order = ["none", "error", "converted", "no size", "same size", "refreshed"]
+    table = pd.DataFrame([{"Item": r["item"], "Price": f"${r['price']:.2f}" if "price" in r else "",
+                           "Check": notes[r["status"]], "Product": r.get("product") or "",
+                           "Store": names.get(r["store_id"], "")}
+                          for r in sorted(rows, key=lambda r: (order.index(r["status"]), r["item"]))])
+    st.caption("Check that the products are what you'd buy. To change one, use *Choose a product yourself* or type "
+               "the price in the grid.")
+    st.dataframe(table, hide_index=True, column_config={"Product": st.column_config.TextColumn(width="large")})
 
 
 def render_discount_types(stores):
@@ -501,6 +578,7 @@ def render_kroger_lookup(client: KrogerClient, kroger_stores: list[dict], items:
                                 product=f"{o['brand']} {o['description']} {o['size']}".strip(),
                                 product_id=o["product_id"], source="kroger")
             st.session_state.pop(f"kr_found_{loc}", None)
+            st.session_state.price_version = st.session_state.get("price_version", 0) + 1
             st.session_state.pop("plan_result", None)
             st.rerun()
 

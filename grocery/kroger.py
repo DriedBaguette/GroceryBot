@@ -81,7 +81,9 @@ class KrogerClient:
                 continue
             promo = price.get("promo") or 0
             effective = promo if 0 < promo < regular else regular
+            ways = {str(k).lower(): bool(v) for k, v in (it.get("fulfillment") or {}).items()}
             out.append({
+                "ship_only": ways.get("shiptohome", False) and not any(v for k, v in ways.items() if k != "shiptohome"),
                 "product_id": product.get("productId"),
                 "description": product.get("description") or "",
                 "brand": product.get("brand") or "",
