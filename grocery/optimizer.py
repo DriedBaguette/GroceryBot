@@ -35,6 +35,7 @@ class Coupon:
     amount: float            # dollars off, or percent off
     min_spend: float = 0.0
     percent: bool = False
+    info: dict | None = None  # what to show for it, if anything
 
     def value(self, spend: float) -> float:
         if spend < self.min_spend:
@@ -68,6 +69,7 @@ class Line:
     coupon: float
     cost: float
     discount: float = 0.0
+    coupon_info: dict | None = None
 
 
 @dataclass
@@ -200,15 +202,16 @@ def _evaluate(modes, need, stores, tours, miles, minutes, trip) -> Plan | None:
             if p is None:
                 continue
             unit = p * (1 + s.delivery.markup_pct / 100) if mode == "delivery" else p
-            coupon = max((c.value(unit * qty) for c in s.item_coupons.get(item, ())), default=0.0)
+            used = max(s.item_coupons.get(item, ()), key=lambda c: c.value(unit * qty), default=None)
+            coupon = used.value(unit * qty) if used else 0.0
             pct = 0.0 if mode == "delivery" else s.discounts.get(item, 0.0)
             discount = (unit * qty - coupon) * pct / 100
             cost = unit * qty - coupon - discount
             if best is None or cost < best[0] - 1e-9:
-                best = (cost, i, unit, coupon, discount)
+                best = (cost, i, unit, coupon, discount, used.info if coupon else None)
         if best is None:
             return None  # this combination can't supply every item
-        lines[best[1]].append(Line(item, qty, best[2], best[3], best[0], best[4]))
+        lines[best[1]].append(Line(item, qty, best[2], best[3], best[0], best[4], best[5]))
 
     visits: list[Visit] = []
     shelf = coupons = discounts = delivery_total = 0.0

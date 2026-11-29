@@ -40,7 +40,9 @@ No key needed for: car MPG (EPA fueleconomy.gov), VIN decoding (NHTSA), address 
    so you only update what changed.
 5. **Coupons** – per store: item coupons or whole-order deals ("$10 off $75"), in $ or %. You can import a
    CSV or JSON list of clipped coupons; it matches them to your list and you tick the ones to use.
-   If a clipper bot saves `coupons/safeway.json` in the private data repo, its list shows up there too.
+   If a clipper bot saves `coupons/safeway.json` or `coupons/qfc.json` in the private data repo, its list shows up
+   there too, and each plan reads the latest list and uses the plain item coupons that match. Coupons with
+   extra terms or for the whole order still need ticking. You can turn any of them off on the Plan tab.
 6. **Plan** – click *Find the cheapest plan*.
 
 ## Using it on your phone
